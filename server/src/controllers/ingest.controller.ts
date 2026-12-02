@@ -48,6 +48,49 @@ function noteSource(id: string, ip: string | undefined): void {
   }
 }
 
+// ── where a reading's parameters actually are ───────────────────────────────
+// Every collector on this floor nests its metrics under `data`. On 2026-12-02
+// NECKDRILLING1's stopped doing that and began posting
+//
+//   {"machineId":"NECKDRILLING1","timestamp":"…","status":"run",
+//    "ProductionCount":47,"partsTarget":0,"feedRate":72,"spindleSpeed":100,
+//    "alarms":[]}
+//
+// — every parameter at the TOP level, with no `data` object at all. We read
+// parameters only out of `data`, so we stored `{}` and the Parameters popup was
+// telling the literal truth: that reading carried no parameters, because we
+// threw them away at the door. The status badge went on working the whole time,
+// which is why this looked like anything but ingest — `status` is an envelope
+// field and arrived intact.
+//
+// An envelope key is one of the nine `Reading` fields. Anything else at the top
+// level is a parameter, and is read ONLY when there is no `data` to read: a
+// collector that sends `data` is answering the question, and is treated exactly
+// as it was before this existed. That is deliberate — merging the two would
+// let an agent's own `seq` or `uptime` field land in the parameter map of
+// nineteen working machines, where pickProductionKey could prefer it to the
+// real counter. No machine that works today can change behaviour because of
+// this; only one that was storing nothing can start storing something.
+const ENVELOPE: ReadonlySet<string> = new Set([
+  'machineId', 'code', 'machineName', 'name', 'machineType', 'type',
+  'status', 'timestamp', 'data',
+]);
+
+function readingData(r: Reading): Record<string, unknown> {
+  const nested =
+    r.data && typeof r.data === 'object' && !Array.isArray(r.data)
+      ? (r.data as Record<string, unknown>)
+      : null;
+  if (nested && Object.keys(nested).length) return nested;
+
+  const flat: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(r as unknown as Record<string, unknown>)) {
+    if (ENVELOPE.has(k)) continue;
+    flat[k] = v;
+  }
+  return flat;
+}
+
 // A machine pinned in INGEST_BIND takes readings only from its own address.
 // Everything NOT named there is unpoliced and ingests exactly as before.
 function sourceAllowed(id: string, ip: string): boolean {
@@ -139,7 +182,11 @@ export const ingest = asyncHandler(async (req, res) => {
       continue;
     }
     const ts = r.timestamp ? new Date(r.timestamp) : now;
-    const data = r.data && typeof r.data === 'object' ? r.data : {};
+    // Top-level parameters included, for a collector that sends them that way.
+    // See readingData — and note this runs BEFORE linkIsDown and
+    // statusFromData below, so a flat collector's `master` or run flag is found
+    // in the same place a nested one's is.
+    const data = readingData(r);
     const name = r.name || r.machineName;
     const type = r.type || r.machineType;
 
