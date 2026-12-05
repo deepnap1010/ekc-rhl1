@@ -356,14 +356,22 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     if (openGroup && !groups.some((g) => g.key === openGroup) && !heatGroups.some((g) => g.key === openGroup)) setOpenGroup(null);
   }, [openGroup, groups, heatGroups]);
   const openFor = openForCode ? targets.find((t) => t.row.code === openForCode) ?? null : null;
+  // A machine with no dia opens too. It has no target to be scored against,
+  // which is the ONLY thing it is missing — it still has pieces, a time split
+  // and an hour-by-hour shape, and those are exactly what somebody clicking it
+  // wants to see. Sending it to its own page instead was the board saying "I
+  // have nothing for you" about a machine that had made 29 pieces.
+  const openForUn = openForCode && !openFor
+    ? open?.unmeasured.find((u) => u.row.code === openForCode) ?? null
+    : null;
 
   // Mirrors the render condition of the single-machine branch below, exactly —
   // the page must hide its fleet panels for the same frames this shows a board.
-  const machineBoardOpen = !(mode === 'shift' && !shiftName) && targets.length > 0 && !!(open && openFor);
+  const machineBoardOpen = !(mode === 'shift' && !shiftName) && !!(open && (openFor || openForUn));
   useEffect(() => {
-    onMachineOpen?.(machineBoardOpen, machineBoardOpen ? openFor?.row.code ?? null : null);
+    onMachineOpen?.(machineBoardOpen, machineBoardOpen ? (openFor?.row.code ?? openForUn?.row.code ?? null) : null);
     return () => onMachineOpen?.(false, null);   // unmount = no board on screen
-  }, [machineBoardOpen, openFor?.row.code]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [machineBoardOpen, openFor?.row.code, openForUn?.row.code]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!can('production', 'view')) return null;
   const hasDia = rows.some((r) => asgBy.get(r.code.toUpperCase()));
@@ -456,14 +464,17 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
         <div className="text-sm text-steel py-6 text-center">Pick a shift to measure against.</div>
       ) : targets.length === 0 && heatGroups.length === 0 && unmeasured.length === 0 ? (
         <div className="text-sm text-steel py-6 text-center">No machines to show for {effLabel}.</div>
-      ) : open && openFor ? (
+      ) : open && (openFor || openForUn) ? (
         /* ── One MACHINE opened — the full board. Same for either role. ── */
         <div>
           <button onClick={() => setOpenForCode(null)}
             className="mb-3 inline-flex items-center gap-1.5 text-xs font-medium text-steel hover:text-accent transition-colors">
             <ArrowLeft size={13} /> {open.label}
           </button>
-          <OperatorMachineBoard t={openFor} windowMs={netMs} from={effFrom} to={effTo} fullDay={barsFullDay} wide />
+          {openFor
+            ? <OperatorMachineBoard t={openFor} windowMs={netMs} from={effFrom} to={effTo} fullDay={barsFullDay} wide />
+            : <UnmeasuredMachineBoard u={openForUn!} windowMs={effWindowMs} windowLabel={effLabel}
+                from={effFrom} to={effTo} fullDay={barsFullDay} />}
         </div>
       ) : openGroup?.startsWith('heat:') && heatGroups.some((g) => g.key === openGroup) ? (
         /* ── ADMIN, a HEAT group opened — its furnaces, temperature first ── */
@@ -496,7 +507,8 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
               ))}
               {/* The rest of the family, after the ones that can be scored. */}
               {open.unmeasured.map((u) => (
-                <UnmeasuredMachineCard key={u.row.code} r={u.row} reason={u.reason} windowLabel={effLabel} />
+                <UnmeasuredMachineCard key={u.row.code} r={u.row} reason={u.reason} windowLabel={effLabel}
+                  onOpen={() => setOpenForCode(u.row.code)} />
               ))}
             </div>
           </div>
@@ -667,14 +679,17 @@ function FurnaceMachineCard({ r, windowLabel }: { r: MachineActivityRow; windowL
 // a state, it has a runtime split, and it has a reason it is not being counted —
 // which is usually the actionable part: "no production counter" is a job for
 // whoever owns the collector, and it stays invisible if the machine does.
-function UnmeasuredMachineCard({ r, reason, windowLabel }: {
+function UnmeasuredMachineCard({ r, reason, windowLabel, onOpen }: {
   r: MachineActivityRow; reason: string; windowLabel: string;
+  /** Opens it on this board. Absent (the un-grouped lists) it still goes to
+   *  the machine's own page, which is the only place to go from there. */
+  onOpen?: () => void;
 }): JSX.Element {
   const mName = useMachineName();
   const mTitle = useMachineTitle();
-  return (
-    <Link to={`/machines/${encodeURIComponent(r.code)}`}
-      className="card p-4 block transition-all hover:shadow-md hover:border-accent/30 group">
+  const shell = 'card p-4 block transition-all hover:shadow-md hover:border-accent/30 group';
+  const body = (
+    <>
       <div className="flex items-center gap-2">
         <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ border: `2px solid ${dotColor(r.status)}` }} />
         <span className="data font-bold text-sm text-primary truncate group-hover:text-accent transition-colors" title={mTitle(r.code)}>{mName(r.code)}</span>
@@ -703,7 +718,91 @@ function UnmeasuredMachineCard({ r, reason, windowLabel }: {
         <TimeStat label="Stopped" ms={r.stoppedMs} color={RED} />
         <TimeStat label="Downtime" ms={r.idleMs + r.stoppedMs} color="#991B1B" />
       </div>
-    </Link>
+    </>
+  );
+
+  // Inside an opened group it opens ON the board, beside the machines that do
+  // have a dia. Everywhere else there is no board to open onto, so it still
+  // goes to the machine's own page.
+  return onOpen ? (
+    <div role="button" tabIndex={0} onClick={onOpen}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(); } }}
+      className={`${shell} cursor-pointer text-left`}>{body}</div>
+  ) : (
+    <Link to={`/machines/${encodeURIComponent(r.code)}`} className={shell}>{body}</Link>
+  );
+}
+
+// ── One unscored machine, opened ────────────────────────────────────
+// The same board a scored machine gets, with the scoring taken out: no donut,
+// no performance, no ahead/behind, because there is no target to measure
+// against. Everything else is a fact about the machine and survives the
+// missing dia — what it made, where its time went, and the hour-by-hour shape
+// that is usually the reason somebody clicked.
+function UnmeasuredMachineBoard({ u, windowMs, windowLabel, from, to, fullDay }: {
+  u: { row: MachineActivityRow; reason: string };
+  windowMs: number; windowLabel: string; from?: string; to?: string; fullDay?: boolean;
+}): JSX.Element {
+  const mName = useMachineName();
+  const mTitle = useMachineTitle();
+  const r = u.row;
+  const availPct = windowMs > 0 ? Math.min(100, Math.round((r.runningMs / windowMs) * 100)) : 0;
+  const made = r.production;
+  const madePerHr = made != null && windowMs > 0 ? made / (windowMs / 3600_000) : null;
+
+  return (
+    <div className="card p-4">
+      <div className="flex items-center gap-2.5 flex-wrap pb-3 border-b border-line">
+        <span className="data font-bold text-sm text-primary" title={mTitle(r.code)}>{mName(r.code)}</span>
+        <StatusPill status={r.status} title={pillTitle(r)} />
+        <span className="inline-flex items-center gap-1.5 pill bg-base text-steel"><CircleSlash size={11} /> {u.reason}</span>
+        <Link to={`/machines/${encodeURIComponent(r.code)}`}
+          className="text-[11px] text-accent hover:underline ml-auto">Machine page</Link>
+      </div>
+
+      <div className="mt-4 grid gap-5 md:grid-cols-[auto_minmax(0,1fr)] items-center">
+        <div className="flex flex-col items-center justify-center px-4 min-w-[150px]">
+          {made != null ? (
+            <>
+              <span className="data text-4xl font-bold leading-none text-primary">{fmtNum(made)}</span>
+              <span className="text-[11px] text-steel mt-1.5 leading-tight">part produced</span>
+              <span className="text-[11px] text-steel leading-tight">no target</span>
+            </>
+          ) : (
+            <>
+              <span className="data text-2xl font-bold leading-none text-steel/60">—</span>
+              <span className="text-[11px] text-steel mt-1.5 leading-tight text-center">no production counter</span>
+            </>
+          )}
+        </div>
+        <MachineTime run={r.runningMs} idle={r.idleMs} stop={r.stoppedMs} wide />
+      </div>
+
+      <div className="mt-4 grid grid-cols-2 lg:grid-cols-3 gap-2">
+        <Stat label="Part produced" value={made != null ? fmtNum(made) : '—'} color={made ? TEAL : SLATE} sub={windowLabel} />
+        <Stat label="Availability" value={`${availPct}%`} color={availPct >= 75 ? TEAL : availPct >= 50 ? AMBER : RED} sub="runtime share" />
+        <Stat label="Actual rate" value={madePerHr != null ? `${wholeRate(madePerHr)}/hr` : '—'} color={madePerHr ? TEAL : SLATE} sub="no target to compare" />
+      </div>
+
+      {/* The reason somebody clicked. A missing dia says nothing about the
+          hours — the counter stepped when it stepped either way. */}
+      {from && to && (
+        <div className="mt-4">
+          <div className="label mb-1.5">Hourly production</div>
+          <HourlyBars code={r.code} from={from} to={to} perHr={null} height={140} fullDay={fullDay} />
+        </div>
+      )}
+
+      <div className="mt-3 text-[11px] text-steel">
+        {u.reason.includes('dia')
+          ? <>Set a dia on this machine to score these hours against a target. <Link to="/settings?section=diastages" className="text-accent hover:underline">Settings → Dia &amp; Stages</Link></>
+          : 'Its collector publishes no production counter — the bars need one.'}
+      </div>
+
+      {r.productionFrom && (
+        <div className="text-[10px] text-steel mt-2">Pieces counted at {r.productionFrom}</div>
+      )}
+    </div>
   );
 }
 
@@ -1327,7 +1426,12 @@ function HourlyBars({ code, from, to, perHr, height = 160, fullDay = false }: {
     }
     return out;
   }, [data, fromMs, renderEnd, nowMin, perHr, winFrom, winTo, breaks]);
-  const met = (b: { made: number; goal: number | null }): boolean => b.goal != null && b.made >= b.goal;
+  // With no target there is nothing to fall short OF, and amber bars would
+  // read as "under target" on a machine that has none. Unscored hours are
+  // simply what was made.
+  const scored = perHr != null;
+  const met = (b: { made: number; goal: number | null }): boolean =>
+    !scored || (b.goal != null && b.made >= b.goal);
   const max = Math.max(...bars.map((b) => b.made), perHr || 0, 1);
   // The count over each bar is read from across the floor like the rest of
   // the board, so the tallest bar leaves it a strip: the bars and the target
@@ -1382,8 +1486,14 @@ function HourlyBars({ code, from, to, perHr, height = 160, fullDay = false }: {
         </div>
       </div>
       <div className="flex items-center gap-4 mt-2 text-[10px] text-steel">
-        <span className="inline-flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm" style={{ background: TEAL }} /> met the hour's target</span>
-        <span className="inline-flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm" style={{ background: AMBER }} /> under target</span>
+        {scored ? (
+          <>
+            <span className="inline-flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm" style={{ background: TEAL }} /> met the hour's target</span>
+            <span className="inline-flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm" style={{ background: AMBER }} /> under target</span>
+          </>
+        ) : (
+          <span className="inline-flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm" style={{ background: TEAL }} /> pieces made this hour</span>
+        )}
         {bars.some((b) => b.running && b.made > 0) && (
           <span className="inline-flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm" style={{ background: `linear-gradient(90deg, ${TEAL} 50%, ${AMBER} 50%)`, opacity: 0.55 }} /> lighter = this hour so far</span>
         )}
