@@ -688,6 +688,17 @@ function UnmeasuredMachineCard({ r, reason, windowLabel }: {
         <div className="mt-1 text-xs text-steel">{reason}</div>
       </div>
 
+      {/* "Not counted" means not scored against a TARGET — it never meant we
+          do not know what the machine made. When the counter is reporting,
+          the pieces go here: a card reading only uptime and idle, beside a
+          machine page reading 11 pcs, is the board contradicting itself. */}
+      {r.production != null && (
+        <div className="mt-3">
+          <span className="data text-xl font-bold leading-none text-primary">{fmtNum(r.production)}</span>
+          <span className="label ml-1.5">pcs made · no target</span>
+        </div>
+      )}
+
       <div className="mt-3 grid grid-cols-4 gap-1.5">
         <TimeStat label="Uptime" ms={r.runningMs} color={TEAL} />
         <TimeStat label="Idle" ms={r.idleMs} color={AMBER} />
@@ -731,6 +742,14 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
   // only what can be scored. An unmeasurable machine rendered as 0% would read
   // as the worst performer on the floor when it is simply not being counted.
   const allRows = [...g.targets.map((t) => t.row), ...g.unmeasured.map((u) => u.row)];
+  // Pieces made by machines this board cannot SCORE. "Part produced" sums only
+  // the scorable ones, which is right for an attainment card and reads as a
+  // flat lie when every machine in the family is unscored: Neckdrilling said
+  // "0 PART PRODUCED" on 05 Dec while both its machines were making pieces and
+  // the machine page said so. The number was in the row the whole time — only
+  // the dia was missing, and a missing dia is a missing TARGET, not a missing
+  // count. So it is printed beside the zero instead of being withheld.
+  const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
   return (
     <button onClick={onOpen} className="card p-4 flex flex-col text-left transition-all hover:shadow-md hover:border-accent/30 hover:-translate-y-0.5 group">
       <div className="flex items-start justify-between gap-2">
@@ -758,6 +777,11 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
         <div>
           <div className="data text-xl font-bold leading-none text-primary">{fmtNum(actual)}</div>
           <div className="label mt-0.5">Part produced</div>
+          {offPieces > 0 && (
+            <div className="text-[10px] text-steel mt-0.5" title="Made by machines with no dia, so not scored against a target">
+              +{fmtNum(offPieces)} not scored
+            </div>
+          )}
         </div>
         <div className="text-right">
           <div className="data text-xl font-bold leading-none text-steel">{fmtTarget(target)}</div>
@@ -797,6 +821,8 @@ function GroupSummary({ g, windowMs }: { g: GroupTargets; windowMs: number }): J
   // "SPG-06 needs attention"; the summary must not answer "all fine".
   const scorable = g.targets.length > 0;
   const allRows = [...g.targets.map((t) => t.row), ...g.unmeasured.map((u) => u.row)];
+  // Same as the card this was opened from: pieces we can count but not score.
+  const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
   // Capped like the board's: running through a break is not over 100%.
   const avail = windowMs > 0 && scorable ? Math.min(100, Math.round((run / (windowMs * g.targets.length)) * 100)) : 0;
   return (
@@ -813,7 +839,15 @@ function GroupSummary({ g, windowMs }: { g: GroupTargets; windowMs: number }): J
         {scorable && target > 0 ? `${Math.round(pct * 100)}%` : '—'}</div>
       <div className="label mt-0.5 mb-3">{!scorable ? 'nothing scorable in this window' : target > 0 ? `of target · ${avail}% availability` : `no piece due yet · ${avail}% availability`}</div>
       <div className="flex items-end justify-between gap-2">
-        <div><div className="data text-lg font-bold leading-none text-primary">{fmtNum(actual)}</div><div className="label mt-0.5">Produced</div></div>
+        <div>
+          <div className="data text-lg font-bold leading-none text-primary">{fmtNum(actual)}</div>
+          <div className="label mt-0.5">Produced</div>
+          {offPieces > 0 && (
+            <div className="text-[10px] text-steel mt-0.5" title="Made by machines with no dia, so not scored against a target">
+              +{fmtNum(offPieces)} not scored
+            </div>
+          )}
+        </div>
         <div className="text-right"><div className="data text-lg font-bold leading-none text-steel">{fmtTarget(target)}</div><div className="label mt-0.5">Target</div></div>
       </div>
       <div className="mt-2 mb-3"><Bar actual={actual} target={target} /></div>
