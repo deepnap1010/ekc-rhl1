@@ -1,5 +1,5 @@
 // client/src/components/MachineGroupsSettings.tsx
-// Settings @RA@ Machine groups: which machines share a card on the Dashboard.
+// Settings → Machine groups: which machines share a card on the Dashboard.
 //
 // The board's cards have always been DERIVED from the machine code (see
 // lib/machineOrder): the code with its trailing number stripped. That is right
@@ -54,16 +54,21 @@ export default function MachineGroupsSettings(): JSX.Element {
     [groups],
   );
   const loose = useMemo(() => fleet.filter((m) => !inAGroup.has(norm(refOf(m)))), [fleet, inAGroup]);
-  const grouped = fleet.length - loose.length;
 
-  // The family each loose machine falls back to, so "Uncategorized" is not
-  // read as "missing from the Dashboard" — they are all on it, under the card
-  // their code spells.
-  const familyOf = useMemo(() => {
-    const by = new Map<string, string>();
-    for (const g of groupMachines(loose)) for (const m of g.machines) by.set(norm(refOf(m)), g.label);
-    return by;
-  }, [loose]);
+  // The cards the Dashboard draws from the codes — asked of the SAME function
+  // the board asks, so this page can never disagree with the board it explains.
+  //
+  // This is the whole reason the page is laid out this way. "No groups yet"
+  // beside a Dashboard section headed "Machine groups" reads as a contradiction:
+  // the nine cards there ARE groups, nobody just made them. So they are listed
+  // here as cards too, and the counter says which of them are somebody's.
+  const families = useMemo(() => groupMachines(loose), [loose]);
+
+  // A saved group whose machines are all gone from the floor draws no card, so
+  // it cannot be counted as one — the tally has to match what is on screen.
+  const onFloor = useMemo(() => new Set(fleet.map((m) => norm(refOf(m)))), [fleet]);
+  const mine = (groups || []).filter((g) => g.machineRefs.some((r) => onFloor.has(norm(r)))).length;
+  const cards = mine + families.length;
 
   const addGroup = async (): Promise<void> => {
     const label = newName.trim();
@@ -85,18 +90,16 @@ export default function MachineGroupsSettings(): JSX.Element {
           <div className="flex-1 min-w-0">
             <h2 className="font-semibold text-sm text-primary">Machine groups</h2>
             <p className="text-xs text-steel mt-0.5">
-              Which machines share a card on the Dashboard. A machine can be in one group; machines in
-              no group are grouped by their code, as they always were.
+              Which machines share a card on the Dashboard. Every card is listed below — the ones you
+              made, and the ones worked out from the machine codes. A machine can be on one card.
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap gap-1.5 mb-4">
-          <span className="pill bg-base text-steel">{(groups || []).length} group{(groups || []).length === 1 ? '' : 's'}</span>
-          <span className="pill bg-base text-steel">{grouped} grouped</span>
-          <span className={`pill ${loose.length ? 'bg-amber-500/10 text-amber-600' : 'bg-base text-steel'}`}>
-            {loose.length} by code
-          </span>
+          <span className="pill bg-base text-steel">{cards} card{cards === 1 ? '' : 's'} on the Dashboard</span>
+          <span className={`pill ${mine ? 'bg-accent/10 text-accent' : 'bg-base text-steel'}`}>{mine} you made</span>
+          <span className="pill bg-base text-steel">{families.length} from codes</span>
         </div>
 
         {canEdit && (
@@ -118,13 +121,14 @@ export default function MachineGroupsSettings(): JSX.Element {
       {groups === null && <div className="panel p-5 text-sm text-steel">Loading…</div>}
 
       {groups?.length === 0 && (
-        <div className="panel p-8 text-center">
-          <Boxes size={28} className="mx-auto text-steel/40 mb-2" />
-          <p className="text-sm text-primary font-medium">No groups yet</p>
-          <p className="text-xs text-steel mt-1 max-w-md mx-auto">
-            Every card on the Dashboard is currently worked out from the machine codes. Make a group
-            to put machines together that the codes keep apart — a CNC1 and a CNCLATHE04 that are one
-            line of lathes on the floor, for instance.
+        <div className="panel p-4 flex items-start gap-3">
+          <Boxes size={16} className="text-steel/50 mt-0.5 shrink-0" />
+          <p className="text-xs text-steel">
+            <span className="text-primary font-medium">Nothing is missing — you simply have not made a
+            group yet.</span>{' '}
+            The {families.length} cards below are the ones the Dashboard is drawing right now, worked
+            out from the machine codes. Make a group when the code puts a machine on the wrong card
+            — a CNC1 and a CNCLATHE04 that are one line of lathes on the floor, for instance.
           </p>
         </div>
       )}
@@ -134,24 +138,26 @@ export default function MachineGroupsSettings(): JSX.Element {
           onManage={() => setPicker({ id: g._id, label: g.label, description: g.description || '', refs: [...g.machineRefs] })} />
       ))}
 
-      {loose.length > 0 && (
+      {families.length > 0 && (
         <div className="panel p-5">
-          <div className="flex items-start gap-3 mb-3">
+          <div className="flex items-start gap-3 mb-4">
             <span className="w-8 h-8 rounded-lg bg-base flex items-center justify-center shrink-0">
               <Layers size={16} className="text-steel" />
             </span>
             <div className="min-w-0">
-              <h2 className="font-semibold text-sm text-primary">Grouped by code · {loose.length} machine{loose.length === 1 ? '' : 's'}</h2>
+              <h2 className="font-semibold text-sm text-primary">
+                From the machine codes · {families.length} card{families.length === 1 ? '' : 's'}
+              </h2>
               <p className="text-xs text-steel mt-0.5">
-                These are on the Dashboard already, under the card their code spells. Put one in a
-                group only when the code puts it in the wrong place.
+                These are on the Dashboard right now. Nobody made them: the code with its trailing
+                number stripped is the card, so CUTTINGMACHINE05 and CUTTINGMACHINE08 share one.
+                Take one over when you want to decide instead of the code.
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {loose.map((m) => (
-              <LooseChip key={refOf(m)} m={m} family={familyOf.get(norm(refOf(m))) || ''}
-                groups={groups || []} canEdit={canEdit} />
+          <div className="space-y-2.5">
+            {families.map((f) => (
+              <FamilyRow key={f.key} f={f} groups={groups || []} canEdit={canEdit} />
             ))}
           </div>
         </div>
@@ -293,9 +299,49 @@ function GroupPanel({ g, fleet, canEdit, onManage }: {
   );
 }
 
+// ── a card the codes made ───────────────────────────────────────
+function FamilyRow({ f, groups, canEdit }: {
+  f: { key: string; label: string; machines: Machine[] };
+  groups: MachineGroupRow[]; canEdit: boolean;
+}): JSX.Element {
+  const save = useSaveMachineGroup();
+
+  // Taking a family over makes a group that looks identical TODAY. The point is
+  // tomorrow: once it is yours you can pull in machines whose codes spell a
+  // different family, which is the only thing the code rule cannot do and the
+  // whole reason this page exists.
+  const take = async (): Promise<void> => {
+    try {
+      await save.mutateAsync({ label: f.label, machineRefs: f.machines.map(refOf) });
+      toast.success(`${f.label} is yours now — add machines from other cards to it`);
+    } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not make the group'); }
+  };
+
+  return (
+    <div className="rounded-lg border border-line p-3">
+      <div className="flex items-center gap-2 mb-2">
+        <span className="text-xs font-semibold text-primary truncate">{f.label}</span>
+        <span className="pill bg-base text-steel shrink-0">{f.machines.length}</span>
+        {canEdit && (
+          <button onClick={take} disabled={save.isPending}
+            title={`Make a group called ${f.label} holding these ${f.machines.length}, so you can add machines from other cards to it`}
+            className="ml-auto shrink-0 inline-flex items-center gap-1 text-[11px] font-medium text-steel hover:text-accent disabled:opacity-40">
+            <Plus size={12} /> Make a group
+          </button>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {f.machines.map((m) => (
+          <LooseChip key={refOf(m)} m={m} groups={groups} canEdit={canEdit} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // ── a machine in no group: one dropdown puts it in one ──────────────────────
-function LooseChip({ m, family, groups, canEdit }: {
-  m: Machine; family: string; groups: MachineGroupRow[]; canEdit: boolean;
+function LooseChip({ m, groups, canEdit }: {
+  m: Machine; groups: MachineGroupRow[]; canEdit: boolean;
 }): JSX.Element {
   const save = useSaveMachineGroup();
   const mName = useMachineName();
@@ -309,15 +355,14 @@ function LooseChip({ m, family, groups, canEdit }: {
         id: g._id, label: g.label, description: g.description || '',
         machineRefs: [...g.machineRefs, ref],
       });
-      toast.success(`${mName(ref)} @RA@ ${g.label}`);
+      toast.success(`${mName(ref)} → ${g.label}`);
     } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not add the machine'); }
   };
 
   return (
-    <span className="pill bg-base text-primary" title={`${ref} · on the ${family || 'its own'} card`}>
+    <span className="pill bg-base text-primary" title={ref}>
       <span className="w-2 h-2 rounded-full shrink-0" style={{ background: statusStyle(String(m.status || '')).color }} />
       {mName(ref)}
-      {family && <span className="text-steel/70">· {family}</span>}
       {canEdit && groups.length > 0 && (
         <select value="" onChange={(e) => { if (e.target.value) join(e.target.value); }}
           disabled={save.isPending}
