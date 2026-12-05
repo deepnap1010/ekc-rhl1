@@ -31,7 +31,6 @@ import { useAuthStore } from '../store/auth';
 import { windowNetMs, targetUnits, fmtTarget, fmtProcessing, hourlyRate, secToMinPerPc } from '../lib/targets';
 import { processCompare, groupMachines } from '../lib/machineOrder';
 import { useMachineGroups } from '../hooks/useMachineGroups';
-import MachineGroupsEditor from './MachineGroupsEditor';
 import { isFurnaceRef } from '../lib/temperature';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import { resolveRange, shiftDayOn, windowIsLive, type DatePreset } from '../store/filters';
@@ -154,7 +153,6 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
   // first and settles onto the saved ones, rather than flashing empty.
   const savedGroups = useMachineGroups();
   const canEditGroups = can('machines', 'admin');
-  const [editGroups, setEditGroups] = useState(false);
 
   // ── Window filter: page window (default) · per hour · per shift · today · yesterday
   const [mode, setMode] = useState<WinMode>('');
@@ -407,13 +405,14 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
 
         {/* The window this board measures — independent of the page filter */}
         <div className="ml-auto flex items-center gap-1.5 flex-wrap">
-          {/* Which machines share a card. Admin-only here as a courtesy; the
-              rule is enforced on the server, where it counts. */}
+          {/* Which machines share a card. ONE home for that, in Settings — a
+              second editor here would drift from it. Admin-only as a courtesy;
+              the rule is enforced on the server, where it counts. */}
           {canEditGroups && (
-            <button onClick={() => setEditGroups(true)} title="Choose which machines share a card"
+            <Link to="/settings?section=machinegroups" title="Choose which machines share a card"
               className="inline-flex items-center gap-1.5 text-xs font-medium text-steel hover:text-accent border border-line hover:border-accent/40 rounded-lg px-2.5 py-1.5">
               <Boxes size={13} /> Groups
-            </button>
+            </Link>
           )}
           <select value={mode} onChange={(e) => setMode(e.target.value as WinMode)}
             className={selCls(!!mode)} title="Measure targets over this window">
@@ -548,7 +547,6 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
         </div>
       )}
 
-      {editGroups && <MachineGroupsEditor onClose={() => setEditGroups(false)} />}
     </div>
   );
 }

@@ -696,6 +696,8 @@ export interface HourlyProduction {
 export interface MachineGroupRow {
   _id: string;
   label: string;
+  /** Free text for the plant's own use. Never parsed or matched on. */
+  description?: string;
   machineRefs: string[];          // the machines' REAL codes, never their labels
   updatedBy?: { id?: string; name?: string };
   updatedAt?: string;

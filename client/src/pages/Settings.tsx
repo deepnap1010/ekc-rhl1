@@ -10,12 +10,13 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   User as UserIcon, Building2, Bell, Shield, Factory, FileBarChart, Palette,
   Check, Plus, X, Sun, Moon, Monitor, RotateCcw, Info, Lock, ArrowRight,
-  Mail, MessageSquare, KeyRound, ScrollText, Clock, ExternalLink, Pencil, Camera, Ruler,
+  Mail, MessageSquare, KeyRound, ScrollText, Clock, ExternalLink, Pencil, Camera, Ruler, Boxes,
   type LucideIcon,
 } from 'lucide-react';
 import PageHeader from '../components/PageHeader';
 import Modal from '../components/Modal';
 import DiaStagesSettings from '../components/DiaStagesSettings';
+import MachineGroupsSettings from '../components/MachineGroupsSettings';
 import ProdClassSettings from '../components/ProdClassSettings';
 import DowntimeAskSettings from '../components/DowntimeAskSettings';
 import NotifyFlowSettings from '../components/NotifyFlowSettings';
@@ -32,7 +33,8 @@ import {
   type Settings, type ThemeMode, type Severity,
 } from '../lib/settings';
 
-type SectionId = 'profile' | 'company' | 'alerts' | 'security' | 'production' | 'diastages' | 'reports' | 'system';
+type SectionId = 'profile' | 'company' | 'alerts' | 'security' | 'production' | 'diastages'
+  | 'machinegroups' | 'reports' | 'system';
 
 // Shifts / products / process stages are SHARED lists (server app_config) so
 // every desktop sees the same values. Edits here save locally as always, and —
@@ -70,6 +72,7 @@ const SECTIONS: { id: SectionId; label: string; icon: LucideIcon; emoji: string 
   { id: 'security',   label: 'Security & Access',    icon: Shield,      emoji: '🔐' },
   { id: 'production',  label: 'Production & Quality', icon: Factory,     emoji: '🛢️' },
   { id: 'diastages',  label: 'Dia & Stages',         icon: Ruler,       emoji: '📐' },
+  { id: 'machinegroups', label: 'Machine Groups',    icon: Boxes,       emoji: '🧰' },
   { id: 'reports',    label: 'Reports & Compliance', icon: FileBarChart,emoji: '📊' },
   { id: 'system',     label: 'System & Appearance',  icon: Palette,     emoji: '🎨' },
 ];
@@ -137,6 +140,7 @@ export default function Settings() {
           {section === 'security'   && <SecuritySection s={s} />}
           {section === 'production' && <ProductionSection s={s} />}
           {section === 'diastages'  && <DiaStagesSettings />}
+          {section === 'machinegroups' && <MachineGroupsSettings />}
           {section === 'reports'    && <ReportsSection s={s} />}
           {section === 'system'     && <SystemSection s={s} />}
         </div>

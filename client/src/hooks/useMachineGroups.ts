@@ -45,8 +45,9 @@ export function useMachineGroups(): MachineGroupRow[] | null {
 export function useSaveMachineGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, label, machineRefs }: { id?: string; label: string; machineRefs: string[] }) =>
-      machineApi.saveGroup({ label, machineRefs }, id).then((r) => r.data),
+    mutationFn: ({ id, label, description, machineRefs }:
+      { id?: string; label: string; description?: string; machineRefs: string[] }) =>
+      machineApi.saveGroup({ label, description, machineRefs }, id).then((r) => r.data),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['machine-groups'] }); },
   });
 }

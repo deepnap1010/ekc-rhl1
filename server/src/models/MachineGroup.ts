@@ -18,6 +18,10 @@ import mongoose from 'mongoose';
 
 export interface IMachineGroup {
   label: string;
+  // Free text the plant writes for itself — "wet line, both shifts". Never
+  // parsed, never matched on; it exists so a group's purpose outlives whoever
+  // made it.
+  description?: string;
   machineRefs: string[];          // the machines' REAL codes, as they post
   updatedBy?: { id?: string; name?: string };
 }
@@ -25,6 +29,7 @@ export interface IMachineGroup {
 const schema = new mongoose.Schema<IMachineGroup>(
   {
     label:       { type: String, required: true, maxlength: 40 },
+    description: { type: String, maxlength: 200 },
     machineRefs: { type: [String], default: [] },
     updatedBy:   { id: String, name: String },
   },

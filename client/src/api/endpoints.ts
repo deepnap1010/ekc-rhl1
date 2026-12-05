@@ -110,7 +110,7 @@ export const machineApi = {
     api.put(`/machines/${encodeURIComponent(code)}/label`, { displayName }) as unknown as Promise<ApiResponse<MachineLabel>>,
   // Groups an admin made. Everyone reads; only an admin writes (server-gated).
   groups: () => get<MachineGroupRow[]>('/machines/groups'),
-  saveGroup: (body: { label: string; machineRefs: string[] }, id?: string) =>
+  saveGroup: (body: { label: string; description?: string; machineRefs: string[] }, id?: string) =>
     (id
       ? api.put(`/machines/groups/${encodeURIComponent(id)}`, body)
       : api.post('/machines/groups', body)) as unknown as Promise<ApiResponse<MachineGroupRow & { movedFrom?: string[]; dropped?: string[] }>>,

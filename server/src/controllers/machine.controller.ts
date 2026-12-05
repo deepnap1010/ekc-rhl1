@@ -966,14 +966,14 @@ export const setMachineLabel = asyncHandler(async (req, res) => {
 export const listMachineGroups = asyncHandler(async (_req, res) => {
   const rows = await cached('machinegroups', 30_000, () =>
     MachineGroup.find()
-      .select({ label: 1, machineRefs: 1, updatedBy: 1, updatedAt: 1 })
+      .select({ label: 1, description: 1, machineRefs: 1, updatedBy: 1, updatedAt: 1 })
       .sort({ label: 1 })
       .lean());
   return ok(res, rows);
 });
 
 // POST /machines/groups (create) | PUT /machines/groups/:id (update)
-// Admin only — see the routes. Body: { label, machineRefs: string[] }
+// Admin only — see the routes. Body: { label, description?, machineRefs[] }
 //
 // A group has no stored position: like every derived family, it sits where its
 // first machine sits in production-flow order. One ordering rule for both
@@ -982,10 +982,11 @@ export const saveMachineGroup = asyncHandler(async (req, res) => {
   const id = String(req.params.id || '').trim();
   if (id && !mongoose.isValidObjectId(id)) return fail(res, 404, 'Group not found');
 
-  const body = (req.body || {}) as { label?: unknown; machineRefs?: unknown };
+  const body = (req.body || {}) as { label?: unknown; description?: unknown; machineRefs?: unknown };
   const label = String(body.label ?? '').trim();
   if (!label) return fail(res, 400, 'A group needs a name');
   if (label.length > 40) return fail(res, 400, 'Name is too long (40 characters max)');
+  const description = String(body.description ?? '').trim().slice(0, 200);
 
   // Case-insensitive: two cards both reading "Lathes" are not two groups, they
   // are a support call.
@@ -1048,8 +1049,8 @@ export const saveMachineGroup = asyncHandler(async (req, res) => {
   }
 
   const saved = id
-    ? await MachineGroup.findByIdAndUpdate(id, { label, machineRefs, updatedBy: who }, { new: true }).lean()
-    : (await MachineGroup.create({ label, machineRefs, updatedBy: who })).toObject();
+    ? await MachineGroup.findByIdAndUpdate(id, { label, description, machineRefs, updatedBy: who }, { new: true }).lean()
+    : (await MachineGroup.create({ label, description, machineRefs, updatedBy: who })).toObject();
   invalidate('machinegroups');
 
   AuditLog.create({
@@ -1057,8 +1058,8 @@ export const saveMachineGroup = asyncHandler(async (req, res) => {
     user: who,
     action: id ? 'machine.group.update' : 'machine.group.create',
     entity: { type: 'machine_group', id: String(saved?._id || ''), label },
-    before: before ? { label: before.label, machineRefs: before.machineRefs } : null,
-    after: { label, machineRefs },
+    before: before ? { label: before.label, description: before.description, machineRefs: before.machineRefs } : null,
+    after: { label, description, machineRefs },
   }).catch(() => {});
 
   return ok(res, {
