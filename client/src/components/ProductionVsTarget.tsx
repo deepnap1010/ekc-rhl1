@@ -750,6 +750,12 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
   // the dia was missing, and a missing dia is a missing TARGET, not a missing
   // count. So it is printed beside the zero instead of being withheld.
   const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
+  // Nothing on this card has a dia, so there is no target to be a percentage
+  // OF — but there are pieces, and they are this group's production. They go
+  // in the headline, not in a footnote under a zero: "0 PART PRODUCED / +43
+  // not scored" is a card arguing with itself.
+  const noTarget = g.targets.length === 0;
+  const made = noTarget ? offPieces : actual;
   return (
     <button onClick={onOpen} className="card p-4 flex flex-col text-left transition-all hover:shadow-md hover:border-accent/30 hover:-translate-y-0.5 group">
       <div className="flex items-start justify-between gap-2">
@@ -768,27 +774,42 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
               performance, a dash is the absence of a measurement. */}
           <div className="data text-2xl font-bold leading-tight tabular-nums whitespace-nowrap"
             style={{ color: scored ? attainColor(pct) : 'rgb(var(--c-steel, 100 116 139))' }}>
-            {scored ? `${Math.round(pct * 100)}%` : '—'}</div>
-          <div className="label mt-0.5">{g.targets.length && !scored ? 'no piece due yet' : 'of target'}</div>
+            {scored ? `${Math.round(pct * 100)}%` : noTarget && made > 0 ? fmtNum(made) : '—'}</div>
+          <div className="label mt-0.5">
+            {scored ? 'of target' : noTarget ? (made > 0 ? 'pcs · no target' : 'no target') : 'no piece due yet'}
+          </div>
         </div>
       </div>
 
       <div className="mt-3 flex items-end justify-between gap-2">
         <div>
-          <div className="data text-xl font-bold leading-none text-primary">{fmtNum(actual)}</div>
+          <div className="data text-xl font-bold leading-none text-primary">{fmtNum(made)}</div>
           <div className="label mt-0.5">Part produced</div>
-          {offPieces > 0 && (
+          {!noTarget && offPieces > 0 && (
             <div className="text-[10px] text-steel mt-0.5" title="Made by machines with no dia, so not scored against a target">
               +{fmtNum(offPieces)} not scored
             </div>
           )}
         </div>
         <div className="text-right">
-          <div className="data text-xl font-bold leading-none text-steel">{fmtTarget(target)}</div>
-          <div className="label mt-0.5">Target</div>
+          {noTarget ? (
+            <>
+              <div className="text-sm font-semibold leading-none text-steel mt-1.5">No target</div>
+              <div className="label mt-0.5">dia not set</div>
+            </>
+          ) : (
+            <>
+              <div className="data text-xl font-bold leading-none text-steel">{fmtTarget(target)}</div>
+              <div className="label mt-0.5">Target</div>
+            </>
+          )}
         </div>
       </div>
-      <div className="mt-2"><Bar actual={actual} target={target} /></div>
+      {/* A progress bar with no target would be measuring against nothing. The
+          space says what to do about it instead. */}
+      {noTarget
+        ? <div className="mt-2 text-[10px] text-steel">Set a dia to score these against a target.</div>
+        : <div className="mt-2"><Bar actual={actual} target={target} /></div>}
 
       <div className="mt-3 space-y-1.5">
         <AttentionLine rows={allRows} />
@@ -812,19 +833,30 @@ function GroupSummary({ g, windowMs }: { g: GroupTargets; windowMs: number }): J
   const actual = g.targets.reduce((n, t) => n + t.actual, 0);
   const target = g.targets.reduce((n, t) => n + t.due, 0);
   const pct = target ? actual / target : 0;
-  const run = g.targets.reduce((n, t) => n + t.row.runningMs, 0);
-  const idle = g.targets.reduce((n, t) => n + t.row.idleMs, 0);
-  const stop = g.targets.reduce((n, t) => n + t.row.stoppedMs, 0);
   // Same rules as the card it was opened from: the percentage and availability
   // take only what can be scored (0/0 is a dash, not NaN, and not a red 0%),
   // while the health strip takes the whole family — the card just promised
   // "SPG-06 needs attention"; the summary must not answer "all fine".
   const scorable = g.targets.length > 0;
   const allRows = [...g.targets.map((t) => t.row), ...g.unmeasured.map((u) => u.row)];
-  // Same as the card this was opened from: pieces we can count but not score.
+  // Same as the card this was opened from: pieces we can count but not score,
+  // and the headline they belong in when nothing here has a dia.
   const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
-  // Capped like the board's: running through a break is not over 100%.
-  const avail = windowMs > 0 && scorable ? Math.min(100, Math.round((run / (windowMs * g.targets.length)) * 100)) : 0;
+  const noTarget = !scorable;
+  const made = noTarget ? offPieces : actual;
+  // The time split is a fact about the MACHINES, not about attainment, so it
+  // takes the whole group. It used to take the scored ones only, which showed
+  // Neckdrilling "runtime 0m" beside two machine cards reading 2h36m and
+  // 3h35m — the same zero-that-is-not-true as the piece count.
+  const run = allRows.reduce((n, r) => n + r.runningMs, 0);
+  const idle = allRows.reduce((n, r) => n + r.idleMs, 0);
+  const stop = allRows.reduce((n, r) => n + r.stoppedMs, 0);
+  // Availability stays scored-only: it is runtime against the targets' own
+  // windows, and a machine with no target has no window to be available in.
+  const scoredRun = g.targets.reduce((n, t) => n + t.row.runningMs, 0);
+  const avail = windowMs > 0 && scorable ? Math.min(100, Math.round((scoredRun / (windowMs * g.targets.length)) * 100)) : 0;
+  // Seven day-queries only pay off when SOMETHING in the group counts pieces.
+  const countable = scorable || g.unmeasured.some((u) => u.row.production != null);
   return (
     // Deliberately NOT the machine-card look: accent left rail + tinted ground
     // so the eye reads "this is the group's summary", not a sixth machine.
@@ -836,21 +868,31 @@ function GroupSummary({ g, windowMs }: { g: GroupTargets; windowMs: number }): J
       </div>
       <div className="data text-3xl font-bold leading-tight tabular-nums whitespace-nowrap"
         style={{ color: scorable && target > 0 ? attainColor(pct) : 'rgb(var(--c-steel, 100 116 139))' }}>
-        {scorable && target > 0 ? `${Math.round(pct * 100)}%` : '—'}</div>
-      <div className="label mt-0.5 mb-3">{!scorable ? 'nothing scorable in this window' : target > 0 ? `of target · ${avail}% availability` : `no piece due yet · ${avail}% availability`}</div>
+        {scorable && target > 0 ? `${Math.round(pct * 100)}%` : noTarget && made > 0 ? fmtNum(made) : '—'}</div>
+      <div className="label mt-0.5 mb-3">
+        {noTarget
+          ? (made > 0 ? 'pcs · no dia set, so no target' : 'nothing scorable in this window')
+          : target > 0 ? `of target · ${avail}% availability` : `no piece due yet · ${avail}% availability`}
+      </div>
       <div className="flex items-end justify-between gap-2">
         <div>
-          <div className="data text-lg font-bold leading-none text-primary">{fmtNum(actual)}</div>
+          <div className="data text-lg font-bold leading-none text-primary">{fmtNum(made)}</div>
           <div className="label mt-0.5">Produced</div>
-          {offPieces > 0 && (
+          {!noTarget && offPieces > 0 && (
             <div className="text-[10px] text-steel mt-0.5" title="Made by machines with no dia, so not scored against a target">
               +{fmtNum(offPieces)} not scored
             </div>
           )}
         </div>
-        <div className="text-right"><div className="data text-lg font-bold leading-none text-steel">{fmtTarget(target)}</div><div className="label mt-0.5">Target</div></div>
+        <div className="text-right">
+          {noTarget
+            ? <><div className="text-sm font-semibold leading-none text-steel mt-1">No target</div><div className="label mt-0.5">dia not set</div></>
+            : <><div className="data text-lg font-bold leading-none text-steel">{fmtTarget(target)}</div><div className="label mt-0.5">Target</div></>}
+        </div>
       </div>
-      <div className="mt-2 mb-3"><Bar actual={actual} target={target} /></div>
+      {noTarget
+        ? <div className="mt-2 mb-3 text-[10px] text-steel">Set a dia on these machines to score them against a target.</div>
+        : <div className="mt-2 mb-3"><Bar actual={actual} target={target} /></div>}
       <div className="grid grid-cols-3 gap-1.5 mb-3">
         <TimeStat label="Runtime" ms={run} color={TEAL} />
         <TimeStat label="Idle" ms={idle} color={AMBER} />
@@ -860,18 +902,26 @@ function GroupSummary({ g, windowMs }: { g: GroupTargets; windowMs: number }): J
         <AttentionLine rows={allRows} />
         <StatusDots rows={allRows} unmeasured={new Set(g.unmeasured.map((u) => u.row.code))} />
       </div>
-      {/* Seven day-queries for a group with nothing to score would draw a
-          chart stuck on "Reading the week's history…" forever. */}
-      {scorable && <GroupWeekChart g={g} />}
+      {/* Seven day-queries for a group where NOTHING counts pieces would draw
+          a chart stuck on "Reading the week's history…" forever. A group with
+          no dia still counts pieces, and gets the chart in pieces mode. */}
+      {countable && <GroupWeekChart g={g} />}
     </div>
   );
 }
 
-// The group's LAST 7 DAYS as day bars — % of target per production day, the
-// line-dashboard's "month wise" chart at week scale. Each bar reads from the
-// same activity engine (one cached query per day; finished days never
-// refetch), and each day's target is the same net-window model as everything
-// else: the day's span at each machine's frozen rate, breaks excluded.
+// The group's LAST 7 DAYS as day bars — the line-dashboard's "month wise"
+// chart at week scale. Each bar reads from the same activity engine (one
+// cached query per day; finished days never refetch), and each day's target is
+// the same net-window model as everything else: the day's span at each
+// machine's frozen rate, breaks excluded.
+//
+// TWO MODES, because a group with no dia has a week worth seeing too:
+//   · % of target, when any machine here has a rate to be measured against;
+//   · pieces per day, when none has — scaled to the group's own best day, which
+//     is the only honest scale available when there is nothing to divide by.
+// Which one is showing is printed above the bars, so a 90 in pieces mode is
+// never read as 90%.
 function GroupWeekChart({ g }: { g: GroupTargets }): JSX.Element {
   const { shifts, breaks } = useAppConfig();
   const nowMin = Math.floor(Date.now() / 60_000) * 60_000;
@@ -895,8 +945,14 @@ function GroupWeekChart({ g }: { g: GroupTargets }): JSX.Element {
     });
   }, [nowMin, shifts]);
 
-  const codes = useMemo(() => new Set(g.targets.map((t) => t.row.code)), [g]);
+  // Every machine in the group, scored or not — pieces mode needs the ones
+  // without a rate, and % mode ignores them anyway (no rate, no contribution).
+  const codes = useMemo(
+    () => new Set([...g.targets.map((t) => t.row.code), ...g.unmeasured.map((u) => u.row.code)]),
+    [g],
+  );
   const rates = useMemo(() => new Map(g.targets.map((t) => [t.row.code, t.processingSec])), [g]);
+  const byPieces = rates.size === 0;
   const results = useQueries({
     queries: days.map((d) => ({
       queryKey: ['activity', d.fromISO, d.toISO],
@@ -909,39 +965,51 @@ function GroupWeekChart({ g }: { g: GroupTargets }): JSX.Element {
   const bars = days.map((d, i) => {
     const res = results[i].data;
     const netMs = windowNetMs(d.from, d.to, breaks);
-    let actual = 0, target = 0;
+    // `actual`/`target` are the SCORED pair — a machine with no rate must not
+    // land in the numerator of a percentage it has no denominator for.
+    // `pieces` is every machine in the group, which is what pieces mode draws.
+    let actual = 0, target = 0, pieces = 0, seen = false;
     for (const row of res?.data ?? []) {
       if (!codes.has(row.code) || row.production == null) continue;
+      seen = true;
+      pieces += row.production;
       const sec = rates.get(row.code);
       if (!sec) continue;
       actual += row.production;
       target += targetUnits(sec, netMs);
     }
-    return { ...d, actual, target, pct: target > 0 ? actual / target : null };
+    return { ...d, actual, target, pieces, seen, pct: target > 0 ? actual / target : null };
   });
-  const anyData = bars.some((b) => b.pct != null);
+  const anyData = byPieces ? bars.some((b) => b.seen) : bars.some((b) => b.pct != null);
+  // Pieces have no natural ceiling, so the week scales to its own best day.
+  const peak = Math.max(1, ...bars.map((b) => b.pieces));
 
   return (
     <div className="mt-3 pt-3 border-t border-line flex-1 flex flex-col min-h-[120px]">
-      <div className="label mb-2">This week · % of target</div>
+      <div className="label mb-2">This week · {byPieces ? 'pieces' : '% of target'}</div>
       {!anyData ? (
         <div className="text-[10px] text-steel flex-1">Reading the week's history…</div>
       ) : (
         <div className="flex items-end gap-1.5 flex-1" style={{ minHeight: 80 }}>
           {bars.map((b) => {
             const pct = b.pct ?? 0;
-            // Cap the scale at 120% so an over-target day doesn't flatten the rest.
-            const h = (Math.min(pct, 1.2) / 1.2) * 100;
+            // % mode caps the scale at 120% so an over-target day doesn't
+            // flatten the rest; pieces mode scales to the week's best day.
+            const show = byPieces ? b.seen : b.pct != null;
+            const h = byPieces ? (b.pieces / peak) * 100 : (Math.min(pct, 1.2) / 1.2) * 100;
+            const color = byPieces ? TEAL : attainColor(pct);
             return (
               <div key={b.from} className="flex-1 h-full flex flex-col items-center justify-end group/bar cursor-default"
-                title={`${b.label} ${b.date} · ${fmtNum(b.actual)} / ${fmtTarget(b.target)} pcs${b.pct != null ? ` · ${Math.round(pct * 100)}%` : ' · no data'}`}>
-                {b.pct != null && (
-                  <span className="data text-[9px] font-bold mb-0.5 opacity-70 group-hover/bar:opacity-100 transition-opacity" style={{ color: attainColor(pct) }}>
-                    {Math.round(pct * 100)}
+                title={byPieces
+                  ? `${b.label} ${b.date} · ${fmtNum(b.pieces)} pcs${b.seen ? '' : ' · no data'}`
+                  : `${b.label} ${b.date} · ${fmtNum(b.actual)} / ${fmtTarget(b.target)} pcs${b.pct != null ? ` · ${Math.round(pct * 100)}%` : ' · no data'}`}>
+                {show && (
+                  <span className="data text-[9px] font-bold mb-0.5 opacity-70 group-hover/bar:opacity-100 transition-opacity" style={{ color }}>
+                    {byPieces ? fmtNum(b.pieces) : Math.round(pct * 100)}
                   </span>
                 )}
                 <div className="w-full rounded-t transition-all group-hover/bar:brightness-110"
-                  style={{ height: `${b.pct != null ? Math.max(h, 3) : 0}%`, background: b.pct != null ? attainColor(pct) : TRACK }} />
+                  style={{ height: `${show ? Math.max(h, 3) : 0}%`, background: show ? color : TRACK }} />
               </div>
             );
           })}
