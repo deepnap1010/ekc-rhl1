@@ -460,6 +460,14 @@ export interface NotifyFlowConfig {
 }
 
 // Shared (server-side) config — same shifts/products/stages on every desktop.
+/** Idle shorter than `minutes` is running, on the sections listed. Applied
+ *  where the server WRITES spans, so a change takes effect from the moment it
+ *  is saved and restates nothing already recorded. */
+export interface ShortIdleConfig {
+  minutes: number;     // 0 = off
+  families: string[];  // code stems, e.g. CUTTINGMACHINE
+}
+
 export interface AppConfigShape {
   shifts: { name: string; start: string; end: string }[];
   breaks?: BreakWindow[];   // planned daily pauses — targets exclude them
@@ -468,6 +476,7 @@ export interface AppConfigShape {
   processStages: string[];
   prodClass?: ProdClassConfig;   // production classification popup rules
   downtimeAsk?: DowntimeAskConfig;   // downtime-reason popup rules
+  shortIdle?: ShortIdleConfig;       // short pauses that count as running
   notifyFlow?: NotifyFlowConfig;     // who is told what, and how, by role
   departments?: DepartmentRow[];     // the groups roles sit in, in the admin's order
   defaultWindow?: 'shift' | 'day';   // what every screen opens on: the running shift or the full day

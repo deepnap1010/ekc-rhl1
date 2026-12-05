@@ -10,6 +10,7 @@ import { env } from '../config/env.js';
 import { normalizeProdClass, invalidateProdClassCache, invalidateProductionReads, DEFAULT_PROD_CLASS, type ProdClassConfig } from '../utils/prodclass.js';
 import { normalizeDowntimeAsk, invalidateDowntimeAskCache, DEFAULT_DOWNTIME_ASK, type DowntimeAskConfig } from '../utils/downtimeAsk.js';
 import { normalizeNotifyFlow, invalidateNotifyFlowCache, DEFAULT_NOTIFY_FLOW, NOTIFY_EVENTS, type NotifyFlowConfig } from '../utils/notifyFlow.js';
+import { normalizeShortIdle, invalidateShortIdleCache, DEFAULT_SHORT_IDLE, type ShortIdleConfig } from '../utils/shortIdle.js';
 import { loadDepartments } from '../utils/departments.js';
 
 // A stored prodClass that fails today's rules (or was never saved) reads as
@@ -21,6 +22,10 @@ const prodClassOf = (raw: unknown): ProdClassConfig => {
 const downtimeAskOf = (raw: unknown): DowntimeAskConfig => {
   const norm = normalizeDowntimeAsk(raw);
   return typeof norm === 'string' ? DEFAULT_DOWNTIME_ASK : norm;
+};
+const shortIdleOf = (raw: unknown): ShortIdleConfig => {
+  const norm = normalizeShortIdle(raw);
+  return typeof norm === 'string' ? DEFAULT_SHORT_IDLE : norm;
 };
 // The workflow travels with its event registry: the matrix the admin edits
 // lists the events the CODE knows, so a client can never save a rule for an
@@ -83,6 +88,7 @@ export const getConfig = asyncHandler(async (_req, res) => {
     processStages: doc?.processStages?.length ? doc.processStages : DEFAULTS.processStages,
     prodClass: prodClassOf(doc?.prodClass),
     downtimeAsk: downtimeAskOf(doc?.downtimeAsk),
+    shortIdle: shortIdleOf(doc?.shortIdle),
     notifyFlow: notifyFlowOf(doc?.notifyFlow),
     // The groups roles sit in — edited on the Roles page (PUT /rbac/departments),
     // read here so every screen that groups roles sees one list.
@@ -98,7 +104,8 @@ export const getConfig = asyncHandler(async (_req, res) => {
 export const updateConfig = asyncHandler(async (req, res) => {
   const body = req.body as {
     shifts?: IShift[]; products?: string[]; processStages?: string[];
-    stageTemplates?: IStageTemplate[]; prodClass?: unknown; downtimeAsk?: unknown; notifyFlow?: unknown; defaultWindow?: unknown;
+    stageTemplates?: IStageTemplate[]; prodClass?: unknown; downtimeAsk?: unknown; notifyFlow?: unknown;
+    shortIdle?: unknown; defaultWindow?: unknown;
   };
   const set: Record<string, unknown> = {};
   let askBefore: DowntimeAskConfig | null = null;
@@ -107,6 +114,13 @@ export const updateConfig = asyncHandler(async (req, res) => {
     if (typeof norm === 'string') return fail(res, 400, norm);
     askBefore = downtimeAskOf((await AppConfig.findOne({ key: 'global' }).select({ downtimeAsk: 1 }).lean())?.downtimeAsk);
     set.downtimeAsk = norm;
+  }
+  let idleBefore: ShortIdleConfig | null = null;
+  if (body.shortIdle !== undefined) {
+    const norm = normalizeShortIdle(body.shortIdle);
+    if (typeof norm === 'string') return fail(res, 400, norm);
+    idleBefore = shortIdleOf((await AppConfig.findOne({ key: 'global' }).select({ shortIdle: 1 }).lean())?.shortIdle);
+    set.shortIdle = norm;
   }
   let flowBefore: NotifyFlowConfig | null = null;
   if (body.notifyFlow !== undefined) {
@@ -209,6 +223,18 @@ export const updateConfig = asyncHandler(async (req, res) => {
       before: askBefore, after: set.downtimeAsk,
     }).catch(() => {});
   }
+  // Forward-only by construction: the rule runs where spans are written, so
+  // changing it cannot restate a figure anybody has already read. The audit row
+  // is what dates the change when next month's idle looks different.
+  if (set.shortIdle !== undefined) {
+    invalidateShortIdleCache();
+    const u = req.user as { _id?: unknown; name?: string } | undefined;
+    AuditLog.create({
+      at: new Date(), user: { id: String(u?._id || ''), name: u?.name || '' },
+      action: 'settings.shortidle', entity: { type: 'config', label: 'Short-idle rule' },
+      before: idleBefore, after: set.shortIdle,
+    }).catch(() => {});
+  }
   if (set.notifyFlow !== undefined) {
     invalidateNotifyFlowCache();
     const u = req.user as { _id?: unknown; name?: string } | undefined;
@@ -224,6 +250,7 @@ export const updateConfig = asyncHandler(async (req, res) => {
     stageTemplates: doc.stageTemplates?.length ? doc.stageTemplates : DEFAULTS.stageTemplates,
     prodClass: prodClassOf(doc.prodClass),
     downtimeAsk: downtimeAskOf(doc.downtimeAsk),
+    shortIdle: shortIdleOf(doc.shortIdle),
     notifyFlow: notifyFlowOf(doc.notifyFlow),
     departments: await loadDepartments(),
     defaultWindow: doc.defaultWindow === 'day' ? 'day' : 'shift',

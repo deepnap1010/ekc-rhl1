@@ -13,6 +13,7 @@ import { SweepLock } from '../models/SweepLock.js';
 import { errMessage } from '../utils/http.js';
 import { ensureEventSeed, recordState, recordProduction, recordDerivedProduction } from './event.service.js';
 import { normalizeStatus } from '../utils/status.js';
+import { getShortIdleConfig, appliesTo, holdShortIdle } from '../utils/shortIdle.js';
 
 const SWEEP_MS = 30_000; // re-evaluate every 30s
 
@@ -90,8 +91,47 @@ function machineState(m: MachineLike): State {
   return 'up';
 }
 
-/** Open/close the machine's downtime span to match its current state. */
-async function evaluate(ref: string, state: State, now: Date): Promise<void> {
+// ── short idle ──────────────────────────────────────────────────
+// When an idle stretch BEGAN, for the machines the rule is switched on for.
+// Held in memory for the life of the process on purpose: it is a stopwatch, not
+// a record, and the thing it guards against — a two-minute pause becoming two
+// minutes of downtime — is cheap to get wrong once after a restart and
+// expensive to store. See utils/shortIdle for the rule itself.
+const idleSince = new Map<string, number>();
+let idleSeeded = false;
+
+/** Adopt the idle stretches that were already running when this process
+ *  started. Without this, a restart (every deploy is one) starts every
+ *  in-scope machine's stopwatch from zero: the sweep would read a machine
+ *  that has been idle for twenty minutes as RUNNING, close its open span,
+ *  and punch a five-minute hole of fake runtime into the middle of a real
+ *  idle before opening a second span. Seeding from the open span makes the
+ *  threshold already crossed, so the stretch simply continues.
+ *
+ *  Same shape and the same reason as ensureEventSeed: a restart must continue
+ *  what it finds, never fabricate a transition. */
+async function ensureIdleSeed(): Promise<void> {
+  if (idleSeeded) return;
+  idleSeeded = true;
+  try {
+    const open = await DowntimeEvent.find({ type: 'idle', endedAt: null })
+      .select({ machineId: 1, startedAt: 1 }).lean();
+    for (const s of open) {
+      if (s.machineId && s.startedAt) idleSince.set(s.machineId, new Date(s.startedAt).getTime());
+    }
+  } catch (err) {
+    // An un-seeded map costs at most one threshold of idle on each machine
+    // that is idle right now. It must never stop the sweep.
+    console.error('[downtime] idle seed error:', errMessage(err));
+  }
+}
+
+/** Open/close the machine's downtime span to match its current state.
+ *
+ *  `since` backdates the span's start. A short-idle stretch is only recognised
+ *  as idle once it has outlasted the threshold, and the whole stretch counts
+ *  from where it began — six minutes idle is six minutes of idle, not one. */
+async function evaluate(ref: string, state: State, now: Date, since?: Date | null): Promise<void> {
   const open = await DowntimeEvent.findOne({ machineId: ref, endedAt: null }).sort({ startedAt: -1 });
 
   if (state === 'up') {
@@ -114,7 +154,13 @@ async function evaluate(ref: string, state: State, now: Date): Promise<void> {
     open.durationMs = now.getTime() - new Date(open.startedAt).getTime();
     await open.save();
   }
-  await DowntimeEvent.create({ machineId: ref, type: state, startedAt: now, endedAt: null, durationMs: 0 });
+  // Clamped to now: a stopwatch that somehow ran ahead must not write a span
+  // that starts in the future and reads as negative downtime everywhere.
+  const startedAt = since && since.getTime() < now.getTime() ? since : now;
+  await DowntimeEvent.create({
+    machineId: ref, type: state, startedAt,
+    endedAt: null, durationMs: now.getTime() - startedAt.getTime(),
+  });
 }
 
 // Reentrancy guard: a sweep that outlasts SWEEP_MS (slow Atlas round trips at
@@ -140,15 +186,29 @@ export async function sweepDowntime(): Promise<void> {
     if (!leader) return;
 
     await ensureEventSeed();
+    await ensureIdleSeed();
+    // One config read per sweep, not one per machine (it is cached anyway).
+    const shortIdle = await getShortIdleConfig();
     const machines = await Machine.find({}).lean();
     for (const m of machines) {
       const ref = m.code || m.machineId || String(m._id);
       if (!ref) continue;
-      const state = machineState(m);
-      await evaluate(ref, state, now);
+      // The short-idle rule is applied ONCE, here, and both writers below are
+      // fed its answer. The engine's standing promise is that downtime_reports
+      // and machine_events come from one transition detector; deciding this
+      // twice is how the Downtime page and History would start disagreeing
+      // about the same minute.
+      const seen = machineState(m);
+      const held = holdShortIdle(
+        idleSince, ref, seen, now.getTime(),
+        appliesTo(shortIdle, ref) ? shortIdle.minutes * 60_000 : 0,
+      );
+      const state = held.state;
+      const since = held.since == null ? null : new Date(held.since);
+      await evaluate(ref, state, now, since);
       // Same sweep, same state source → the operational event log can never
       // disagree with downtime_reports. Event errors are swallowed inside.
-      await recordState(ref, state === 'up' ? 'running' : state, now);
+      await recordState(ref, state === 'up' ? 'running' : state, now, since);
       const mm = m as { currentParameters?: Record<string, unknown>; lastReadingAt?: Date };
       await recordProduction(ref, mm.currentParameters, now, mm.lastReadingAt ? new Date(mm.lastReadingAt) : null);
       // A machine counted from a signal, not a register (config/derivedCounters).

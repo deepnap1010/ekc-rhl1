@@ -19,6 +19,7 @@ import DiaStagesSettings from '../components/DiaStagesSettings';
 import MachineGroupsSettings from '../components/MachineGroupsSettings';
 import ProdClassSettings from '../components/ProdClassSettings';
 import DowntimeAskSettings from '../components/DowntimeAskSettings';
+import ShortIdleSettings from '../components/ShortIdleSettings';
 import NotifyFlowSettings from '../components/NotifyFlowSettings';
 import { useT } from '../lib/i18n';
 import { useAuthStore } from '../store/auth';
@@ -570,6 +571,7 @@ function AlertsSection({ s }: { s: Settings }) {
           behind the downtime popup itself. */}
       <NotifyFlowSettings />
       <DowntimeAskSettings />
+      <ShortIdleSettings />
 
       <Section title="Alert thresholds" desc="Planning limits for pressure-vessel safety. The live alert engine runs server-side; these guide display & review." icon={Bell}>
         <Row label="Temperature — warning"><NumberField value={s.alerts.tempWarn} onChange={(v) => patchSettings((d) => { d.alerts.tempWarn = v; })} suffix={tUnit} /></Row>

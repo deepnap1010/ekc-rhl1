@@ -49,8 +49,15 @@ export async function ensureEventSeed(): Promise<void> {
 }
 
 /** Record a state observation. Writes only on transition: closes the open session
- *  (duration from timestamps) and opens the new one. */
-export async function recordState(ref: string, state: EventState, now: Date): Promise<void> {
+ *  (duration from timestamps) and opens the new one.
+ *
+ *  `since` backdates the transition. The short-idle rule (utils/shortIdle) only
+ *  knows a pause was real once it has lasted five minutes, and by then the idle
+ *  has been running for five minutes — opening the span at `now` would credit
+ *  those five to running and book one minute of a six-minute idle, which is
+ *  exactly the answer the plant ruled out. Clamped so a backdate can never
+ *  reach behind the session it closes and make History overlap itself. */
+export async function recordState(ref: string, state: EventState, now: Date, since?: Date | null): Promise<void> {
   try {
     if (lastState.get(ref) === state) return;                    // no transition → no event
 
@@ -60,15 +67,19 @@ export async function recordState(ref: string, state: EventState, now: Date): Pr
       lastState.set(ref, state);
       return;
     }
+    const wanted = since ? since.getTime() : now.getTime();
+    const at = new Date(open
+      ? Math.min(now.getTime(), Math.max(wanted, new Date(open.startedAt).getTime()))
+      : wanted);
     if (open) {
-      open.endedAt = now;
-      open.durationMs = now.getTime() - new Date(open.startedAt).getTime();
+      open.endedAt = at;
+      open.durationMs = at.getTime() - new Date(open.startedAt).getTime();
       await open.save();
     }
     await MachineEvent.create({
       machineId: ref, kind: 'state', state,
       prevState: lastState.get(ref) ?? open?.state ?? null,
-      startedAt: now, endedAt: null, durationMs: 0,
+      startedAt: at, endedAt: null, durationMs: 0,
     });
     lastState.set(ref, state);
   } catch (err) {

@@ -29,6 +29,10 @@ export interface IAppConfig {
   // Downtime-reason popup rules (when to ask, how long, which reasons).
   // Shape owned + validated by utils/downtimeAsk.ts; stored as-is here.
   downtimeAsk?: Record<string, unknown>;
+  // Idle shorter than N minutes is running, on the sections it is switched on
+  // for. Shape owned + validated by utils/shortIdle.ts; stored as-is here.
+  // Applied where spans are WRITTEN, so a change here is forward-only.
+  shortIdle?: Record<string, unknown>;
   // Who is told about a counter advance / a long downtime, and how (popup,
   // notice, nothing), by role. Shape owned + validated by utils/notifyFlow.ts.
   notifyFlow?: Record<string, unknown>;
@@ -62,6 +66,7 @@ const appConfigSchema = new mongoose.Schema<IAppConfig>(
     prodClass:     { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     downtimeAsk:   { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     notifyFlow:    { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
+    shortIdle:     { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     departments:   { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     defaultWindow: { type: String, enum: ['shift', 'day'] },
     updatedBy:     { type: String },

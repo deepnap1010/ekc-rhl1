@@ -98,7 +98,7 @@ export const eventsApi = {
 
 export const configApi = {
   get: () => get<AppConfigShape>('/config'),
-  update: (body: Partial<Pick<AppConfigShape, 'shifts' | 'products' | 'processStages' | 'stageTemplates' | 'prodClass' | 'downtimeAsk' | 'defaultWindow'>> & { notifyFlow?: Pick<NotifyFlowConfig, 'rules'> }) =>
+  update: (body: Partial<Pick<AppConfigShape, 'shifts' | 'products' | 'processStages' | 'stageTemplates' | 'prodClass' | 'downtimeAsk' | 'shortIdle' | 'defaultWindow'>> & { notifyFlow?: Pick<NotifyFlowConfig, 'rules'> }) =>
     api.put('/config', body) as unknown as Promise<ApiResponse<AppConfigShape>>,
 };
 
