@@ -690,6 +690,17 @@ export interface HourlyProduction {
 
 // The name people call a machine. Server-side and shared, so one rename
 // reaches every user on every device; the machine's real code never changes.
+/** A group an admin made, as opposed to the family a code spells. The board,
+ *  the Reports page, the report mail and the dia settings all bucket by these;
+ *  machines in none of them keep their derived family. */
+export interface MachineGroupRow {
+  _id: string;
+  label: string;
+  machineRefs: string[];          // the machines' REAL codes, never their labels
+  updatedBy?: { id?: string; name?: string };
+  updatedAt?: string;
+}
+
 export interface MachineLabel {
   machineRef: string;      // the REAL code the PLC posts under
   displayName: string;

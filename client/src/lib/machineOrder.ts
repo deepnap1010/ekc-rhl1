@@ -100,13 +100,54 @@ export function groupOf(m: Orderable): MachineGroup {
   return { key: stem, label: FAMILY_LABELS[stem] ?? words.map(titleCase).join(' ') };
 }
 
-/** Bucket machines into families, each already in production-flow order.
- *  Groups themselves follow the order of their first (flow-ordered) machine. */
-export function groupMachines<T extends Orderable>(rows: T[]): { key: string; label: string; machines: T[] }[] {
-  const by = new Map<string, { key: string; label: string; machines: T[] }>();
+// ── groups somebody made ────────────────────────────────────────────────────
+// Everything above DERIVES a family from the code, which is right until it is
+// not: CNC1, CNCLATHE04 and LATHE05 spell three families and are one line on
+// the floor. An admin can save a group (server: machine_groups, GET
+// /machines/groups) and its machines bucket by that instead. A machine in no
+// saved group is grouped exactly as it always was, so an empty list leaves
+// every board identical to before this existed.
+export interface SavedGroup { _id?: string; label: string; machineRefs: string[] }
+
+/** Refs compared without punctuation or case: a group saved holding "SPG-06"
+ *  must still hold the machine posting as SPG06. Mirrors the server's
+ *  utils/machineRef normRef and the client's lib/machineName one — the three
+ *  have to agree or a group silently loses a machine. */
+const normKey = (s: string): string => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+/** ref —> the saved group holding it. A machine listed in two groups would be
+ *  counted twice on the board; the server moves it out of the old group on
+ *  every save, so the later entry here simply confirms the same answer. */
+function savedIndex(saved: SavedGroup[] | null | undefined): Map<string, MachineGroup> {
+  const by = new Map<string, MachineGroup>();
+  for (const g of saved || []) {
+    const label = String(g.label || '').trim();
+    if (!label) continue;
+    const key = `g:${g._id || label}`;
+    for (const ref of g.machineRefs || []) by.set(normKey(ref), { key, label });
+  }
+  return by;
+}
+
+/** Bucket machines into groups, each already in production-flow order.
+ *  Groups themselves follow the order of their first (flow-ordered) machine —
+ *  saved groups included, so one rule places every card on the board.
+ *
+ *  `saved: true` marks a group an admin MADE, as against one a code spelled.
+ *  The boards do not care — a card is a card — but the group editor does: it
+ *  tells someone ticking a machine whether they are taking it OUT of a group
+ *  somebody made, which is worth warning about, or merely off the family its
+ *  code spells, which is not a place anyone put it. */
+export function groupMachines<T extends Orderable>(
+  rows: T[],
+  saved?: SavedGroup[] | null,
+): { key: string; label: string; machines: T[]; saved?: boolean }[] {
+  const bySaved = savedIndex(saved);
+  const by = new Map<string, { key: string; label: string; machines: T[]; saved?: boolean }>();
   for (const m of [...rows].sort(processCompare)) {
-    const g = groupOf(m);
-    const hit = by.get(g.key) || { key: g.key, label: g.label, machines: [] as T[] };
+    const own = bySaved.get(normKey(refOf(m)));
+    const g = own ?? groupOf(m);
+    const hit = by.get(g.key) || { key: g.key, label: g.label, machines: [] as T[], ...(own ? { saved: true } : {}) };
     hit.machines.push(m);
     by.set(g.key, hit);
   }

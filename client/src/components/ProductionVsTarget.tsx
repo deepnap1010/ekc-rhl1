@@ -30,6 +30,8 @@ import { useAppConfig } from '../hooks/useAppConfig';
 import { useAuthStore } from '../store/auth';
 import { windowNetMs, targetUnits, fmtTarget, fmtProcessing, hourlyRate, secToMinPerPc } from '../lib/targets';
 import { processCompare, groupMachines } from '../lib/machineOrder';
+import { useMachineGroups } from '../hooks/useMachineGroups';
+import MachineGroupsEditor from './MachineGroupsEditor';
 import { isFurnaceRef } from '../lib/temperature';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import { resolveRange, shiftDayOn, windowIsLive, type DatePreset } from '../store/filters';
@@ -146,6 +148,13 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
   // board instead of freezing at open-time.
   const [openForCode, setOpenForCode] = useState<string | null>(null);
   const [openGroup, setOpenGroup] = useState<string | null>(null);
+
+  // The groups an admin made. null while the server has not answered, which
+  // groupMachines reads as "none" — so the board renders its derived families
+  // first and settles onto the saved ones, rather than flashing empty.
+  const savedGroups = useMachineGroups();
+  const canEditGroups = can('machines', 'admin');
+  const [editGroups, setEditGroups] = useState(false);
 
   // ── Window filter: page window (default) · per hour · per shift · today · yesterday
   const [mode, setMode] = useState<WinMode>('');
@@ -274,8 +283,8 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     [boardRows],
   );
   const heatGroups = useMemo(
-    () => groupMachines(heatRows).map((g) => ({ key: `heat:${g.key}`, label: g.label, rows: g.machines })),
-    [heatRows],
+    () => groupMachines(heatRows, savedGroups).map((g) => ({ key: `heat:${g.key}`, label: g.label, rows: g.machines })),
+    [heatRows, savedGroups],
   );
 
   // Whatever is left. A plant has twenty machines and a board that showed
@@ -301,14 +310,14 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
   const groups = useMemo<GroupTargets[]>(() => {
     const byRow = new Map(targets.map((t) => [t.row, t]));
     const byUn = new Map(unmeasured.map((u) => [u.row, u]));
-    return groupMachines([...targets.map((t) => t.row), ...unmeasured.map((u) => u.row)])
+    return groupMachines([...targets.map((t) => t.row), ...unmeasured.map((u) => u.row)], savedGroups)
       .map((g) => ({
         key: g.key,
         label: g.label,
         targets: g.machines.map((m) => byRow.get(m)).filter(Boolean) as TargetRow[],
         unmeasured: g.machines.map((m) => byUn.get(m)).filter(Boolean) as UnmeasuredRow[],
       }));
-  }, [targets, unmeasured]);
+  }, [targets, unmeasured, savedGroups]);
 
   // Nothing should reach this any more — every machine now lands on a group
   // card, a heat card, or its family's unmeasured list. It stays as the tripwire
@@ -331,6 +340,11 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
   // machines to an operator, and a family that is one unmeasured machine and
   // nothing else must still land somewhere: a ">1" test dropped it from both
   // lists and left the operator a blank panel.
+  // Unchanged by saved groups ON PURPOSE. These two lists are the OPERATOR
+  // board's rule (the admin branch below renders every group as a card), and
+  // an operator holding one machine of a five-machine group is still looking
+  // at one machine: a summary card of it would be strictly less than the full
+  // board this gives them.
   const grouped = useMemo(() => groups.filter((g) => !(g.targets.length === 1 && g.unmeasured.length === 0)), [groups]);
   const lone = useMemo(
     () => groups.filter((g) => g.targets.length === 1 && g.unmeasured.length === 0).map((g) => g.targets[0]),
@@ -393,6 +407,14 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
 
         {/* The window this board measures — independent of the page filter */}
         <div className="ml-auto flex items-center gap-1.5 flex-wrap">
+          {/* Which machines share a card. Admin-only here as a courtesy; the
+              rule is enforced on the server, where it counts. */}
+          {canEditGroups && (
+            <button onClick={() => setEditGroups(true)} title="Choose which machines share a card"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-steel hover:text-accent border border-line hover:border-accent/40 rounded-lg px-2.5 py-1.5">
+              <Boxes size={13} /> Groups
+            </button>
+          )}
           <select value={mode} onChange={(e) => setMode(e.target.value as WinMode)}
             className={selCls(!!mode)} title="Measure targets over this window">
             <option value="">Page window · {windowLabel}</option>
@@ -525,6 +547,8 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
           {excluded.map((e) => <span key={e.code}><span className="data font-medium text-primary" title={mTitle(e.code)}>{mName(e.code)}</span> — {e.reason}. </span>)}
         </div>
       )}
+
+      {editGroups && <MachineGroupsEditor onClose={() => setEditGroups(false)} />}
     </div>
   );
 }

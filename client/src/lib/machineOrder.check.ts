@@ -1,6 +1,7 @@
 // Self-check for the grouping rules. Run: npx --prefix server tsx client/src/lib/machineOrder.check.ts
 // (no test runner in this project — plain asserts, one file, runnable anywhere)
 import { groupOf, groupMachines, canonicalFamily, familySpellings } from './machineOrder';
+import type { SavedGroup } from './machineOrder';
 
 const eq = (what: string, got: unknown, want: unknown): void => {
   const [a, b] = [JSON.stringify(got), JSON.stringify(want)];
@@ -48,5 +49,36 @@ eq('a family with one spelling is untouched', canonicalFamily('CUTTINGMACHINE'),
 eq('stage matching sees every spelling', familySpellings('ISB').join(','), 'ISB,INTERNALSHOTBLASTING,SHOTBLASTING');
 eq('and just the one where there is only one', familySpellings('CUTTINGMACHINE').join(','), 'CUTTINGMACHINE');
 eq('unrelated families stay apart', groupMachines([{ code: 'CUTTINGMACHINE04' }, { code: 'ISB01' }]).length, 2);
+
+// ── Groups somebody made ────────────────────────────────────────────────────
+// The point of the feature: three code families, one line on the floor.
+const LATHES: SavedGroup[] = [{ _id: 'g1', label: 'Lathes', machineRefs: ['CNC-1', 'CNCLATHE04', 'LATHE05'] }];
+const mixed = [{ code: 'CNC1' }, { code: 'CNCLATHE04' }, { code: 'LATHE05' }, { code: 'SPG02' }];
+
+eq('without a saved group, three families', groupMachines(mixed).length, 4);
+const withSaved = groupMachines(mixed, LATHES);
+eq('with one, they collapse', withSaved.length, 2);
+const lathes = withSaved.find((g) => g.label === 'Lathes');
+const spg = withSaved.find((g) => g.key === 'SPG');
+if (!lathes) throw new Error('the saved group did not form at all');
+if (!spg) throw new Error('the machine outside the saved group lost its family');
+eq('the saved group holds all three', lathes.machines.length, 3);
+eq('and is marked as made, not derived', lathes.saved, true);
+eq('its key is stable across renames', lathes.key, 'g:g1');
+eq('a machine outside it keeps its family', spg.machines.length, 1);
+eq('and that one is not marked saved', spg.saved, undefined);
+
+// A group saved holding "CNC-1" must still hold the machine posting as CNC1:
+// collectors punctuate differently between versions.
+eq('punctuation does not lose a machine', lathes.machines.some((m) => m.code === 'CNC1'), true);
+
+// An empty or absent list must change nothing at all — the feature is
+// invisible until somebody makes a group.
+eq('no saved groups', groupMachines(mixed, []).length, 4);
+eq('null saved groups', groupMachines(mixed, null).length, 4);
+// A group naming machines that are not on this board yields no empty card.
+eq('absent machines make no card', groupMachines([{ code: 'SPG02' }], LATHES).length, 1);
+// A nameless group is ignored rather than drawn as a blank card.
+eq('a blank label is skipped', groupMachines(mixed, [{ label: '  ', machineRefs: ['CNC1'] }]).length, 4);
 
 console.log('machineOrder: all checks passed');

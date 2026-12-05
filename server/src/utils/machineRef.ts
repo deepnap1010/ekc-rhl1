@@ -9,6 +9,14 @@ const ESCAPE = /[.*+?^${}()|[\]\\]/g;
 /** A query value matching one machine ref regardless of case. */
 export const refMatch = (ref: string): RegExp => new RegExp(`^${ref.replace(ESCAPE, '\\$&')}$`, 'i');
 
+/** A ref stripped to letters and digits, for comparing SPINNING-06, SPG-06 and
+ *  "spg 06" as one machine. Collectors punctuate differently between versions,
+ *  so anything matching a ref a HUMAN typed has to ignore punctuation; stored
+ *  values are never rewritten, only compared. Mirrors the client's
+ *  lib/machineName normRef, which must agree with it. */
+export const normRef = (s: string): string =>
+  String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
 /** Case-insensitive membership, for scope lists. */
 export const refIn = (list: string[] | null | undefined, ref: string): boolean =>
   (list || []).some((r) => r.toUpperCase() === ref.toUpperCase());

@@ -28,6 +28,7 @@ import { toast } from '../store/toast';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import { fmtTime } from '../lib/format';
 import { groupMachines } from '../lib/machineOrder';
+import { useMachineGroups } from '../hooks/useMachineGroups';
 import { stageForMachine, cycleSecFor } from '../lib/diaStage';
 import type { DiaConfig, StageTemplate, Machine } from '../types/api';
 
@@ -499,7 +500,13 @@ function AssignPanel({ machines, dias, asgBy, canEdit, onSaved }: {
   // stages are Cutting/Spinning), the server refuses to guess — so this panel
   // asks: a small stage picker for exactly that case.
   const [askStage, setAskStage] = useState<{ code: string; dia: DiaConfig } | null>(null);
-  const groups = useMemo(() => groupMachines(machines), [machines]);
+  // Grouped the way the dashboard groups, so a supervisor assigning dias reads
+  // the same cards they just looked at. Stage AUTO-PICK is deliberately NOT
+  // affected: lib/diaStage matches on the family a code spells, because what
+  // process a machine performs is a fact about the machine, not about which
+  // card an admin filed it under.
+  const savedGroups = useMachineGroups();
+  const groups = useMemo(() => groupMachines(machines, savedGroups), [machines, savedGroups]);
   const active = dias.filter((d) => d.active);
 
   const doAssign = async (code: string, diaName: string, stage?: string) => {

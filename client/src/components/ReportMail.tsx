@@ -20,6 +20,7 @@ import { useAuthStore } from '../store/auth';
 import { useAppConfig } from '../hooks/useAppConfig';
 import { useMachineName } from '../lib/machineName';
 import { groupMachines } from '../lib/machineOrder';
+import { useMachineGroups } from '../hooks/useMachineGroups';
 import { toast } from '../store/toast';
 import type { ReportSchedule, ReportScheduleInput, ReportMailRun, ReportFrequency, ReportPeriod, ReportRunStatus } from '../types/api';
 
@@ -638,7 +639,8 @@ function MachinePicker({ value, onChange }: { value: string[]; onChange: (v: str
     queryFn: () => machineApi.list({ limit: 200 }).then((r) => r.data),
     staleTime: 60_000,
   });
-  const groups = useMemo(() => groupMachines(data || []), [data]);
+  const savedGroups = useMachineGroups();
+  const groups = useMemo(() => groupMachines(data || [], savedGroups), [data, savedGroups]);
   const picked = new Set(value.map((v) => v.toUpperCase()));
   const match = (code: string): boolean => !q.trim() || `${code} ${mName(code)}`.toLowerCase().includes(q.trim().toLowerCase());
   const flip = (code: string): void => {

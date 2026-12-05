@@ -42,6 +42,7 @@ import type {
   HourlyProduction,
   DiaTraceRow,
   MachineLabel,
+  MachineGroupRow,
   ScheduledDia,
   DowntimeReasonsSummary,
   ReportSchedule,
@@ -107,6 +108,14 @@ export const machineApi = {
   labels: () => get<MachineLabel[]>('/machines/labels'),
   setLabel: (code: string, displayName: string) =>
     api.put(`/machines/${encodeURIComponent(code)}/label`, { displayName }) as unknown as Promise<ApiResponse<MachineLabel>>,
+  // Groups an admin made. Everyone reads; only an admin writes (server-gated).
+  groups: () => get<MachineGroupRow[]>('/machines/groups'),
+  saveGroup: (body: { label: string; machineRefs: string[] }, id?: string) =>
+    (id
+      ? api.put(`/machines/groups/${encodeURIComponent(id)}`, body)
+      : api.post('/machines/groups', body)) as unknown as Promise<ApiResponse<MachineGroupRow & { movedFrom?: string[]; dropped?: string[] }>>,
+  deleteGroup: (id: string) =>
+    api.delete(`/machines/groups/${encodeURIComponent(id)}`) as unknown as Promise<ApiResponse<{ deleted: boolean; label: string; released: number }>>,
   activity: (params: { from: string; to: string }) => get<MachineActivityRow[], ActivityMeta>('/machines/activity', params),
   get: (code: string) => get<Machine>(`/machines/${code}`),
   stats: (code: string, params?: Params) => get<MachineStats>(`/machines/${code}/stats`, params),

@@ -23,8 +23,9 @@ import { loadCorrections, correctSteps, inPiecesPeriod } from '../utils/correcti
 import { cached, invalidate } from '../utils/cache.js';
 import { readingSignature, pickColumns } from '../utils/history.js';
 import { MachineLabel } from '../models/MachineLabel.js';
+import { MachineGroup, type IMachineGroup } from '../models/MachineGroup.js';
 import { AuditLog } from '../models/AuditLog.js';
-import { refMatch } from '../utils/machineRef.js';
+import { refMatch, normRef } from '../utils/machineRef.js';
 import { excludedPiecesBy } from '../utils/prodclass.js';
 import { normalizeStatus, sessionStateAt } from '../utils/status.js';
 
@@ -950,4 +951,144 @@ export const setMachineLabel = asyncHandler(async (req, res) => {
   }).catch(() => {});
 
   return ok(res, { machineRef: realRef, displayName: raw });
+});
+
+// ── groups people made, not families codes spell ────────────────────────────
+// The board's cards are derived from the code (client's lib/machineOrder), so
+// CNC1, CNCLATHE04 and LATHE05 make three cards although the floor calls them
+// all lathes. These three endpoints let an admin say otherwise. A machine in
+// no saved group keeps its derived family, so an empty collection behaves
+// exactly as the app did before any of this existed.
+
+// GET /machines/groups — everyone reads. The dashboard board, the Reports
+// page, the report mail and the dia settings all bucket by this one answer,
+// so they cannot disagree about what a group is.
+export const listMachineGroups = asyncHandler(async (_req, res) => {
+  const rows = await cached('machinegroups', 30_000, () =>
+    MachineGroup.find()
+      .select({ label: 1, machineRefs: 1, updatedBy: 1, updatedAt: 1 })
+      .sort({ label: 1 })
+      .lean());
+  return ok(res, rows);
+});
+
+// POST /machines/groups (create) | PUT /machines/groups/:id (update)
+// Admin only — see the routes. Body: { label, machineRefs: string[] }
+//
+// A group has no stored position: like every derived family, it sits where its
+// first machine sits in production-flow order. One ordering rule for both
+// kinds of card beats a second one that only some cards obey.
+export const saveMachineGroup = asyncHandler(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (id && !mongoose.isValidObjectId(id)) return fail(res, 404, 'Group not found');
+
+  const body = (req.body || {}) as { label?: unknown; machineRefs?: unknown };
+  const label = String(body.label ?? '').trim();
+  if (!label) return fail(res, 400, 'A group needs a name');
+  if (label.length > 40) return fail(res, 400, 'Name is too long (40 characters max)');
+
+  // Case-insensitive: two cards both reading "Lathes" are not two groups, they
+  // are a support call.
+  const clashQ: FilterQuery<IMachineGroup> = { label: refMatch(label) };
+  if (id) clashQ._id = { $ne: id };
+  const clash = await MachineGroup.findOne(clashQ).lean();
+  if (clash) return fail(res, 409, `A group called "${clash.label}" already exists`);
+
+  const before = id ? await MachineGroup.findById(id).lean() : null;
+  if (id && !before) return fail(res, 404, 'Group not found');
+
+  // Every ref must be a machine that really posts, and is stored in the exact
+  // spelling that machine uses. A typo would hold a machine that does not
+  // exist while the real one sat in its derived family — both look plausible
+  // on the board, so nobody would ever catch it.
+  //
+  // With ONE exception, which is the difference between a typo and history: a
+  // ref already in this group that no longer resolves is a machine somebody
+  // deleted or renamed since. Refusing the save there would make one retired
+  // machine lock its whole group — uneditable for ever, for a reason nobody
+  // could see. Those are dropped instead, and named back to the caller.
+  const asked = Array.isArray(body.machineRefs)
+    ? body.machineRefs.map((r) => String(r ?? '').trim()).filter(Boolean)
+    : [];
+  const fleet = await Machine.find({}).select({ code: 1, machineId: 1 }).lean();
+  const real = new Map<string, string>();
+  for (const m of fleet) {
+    const ref = String(m.code || m.machineId || '');
+    if (ref) real.set(normRef(ref), ref);
+  }
+  const held = new Set((before?.machineRefs || []).map(normRef));
+  const machineRefs: string[] = [];
+  const unknown: string[] = [];
+  const dropped: string[] = [];
+  for (const r of asked) {
+    const hit = real.get(normRef(r));
+    if (!hit) { (held.has(normRef(r)) ? dropped : unknown).push(r); continue; }
+    if (!machineRefs.includes(hit)) machineRefs.push(hit);   // one machine once
+  }
+  if (unknown.length) {
+    return fail(res, 400, `No machine posts as ${unknown.map((u) => `"${u}"`).join(', ')}`);
+  }
+
+  const who = { id: String((req.user as { _id?: unknown })?._id || ''), name: (req.user as { name?: string })?.name };
+
+  // One machine, ONE group. Two groups holding it would show its pieces on two
+  // cards and an operator reading both would count the shift twice. The save
+  // in hand wins and the machine simply leaves wherever it was — reported
+  // back as `movedFrom` so the admin is told, rather than finding out later
+  // that another card quietly lost a machine.
+  let movedFrom: string[] = [];
+  if (machineRefs.length) {
+    const othersQ: FilterQuery<IMachineGroup> = { machineRefs: { $in: machineRefs } };
+    if (id) othersQ._id = { $ne: id };
+    const taken = await MachineGroup.find(othersQ).select({ label: 1 }).lean();
+    if (taken.length) {
+      await MachineGroup.updateMany(othersQ, { $pull: { machineRefs: { $in: machineRefs } } });
+      movedFrom = taken.map((g) => g.label);
+    }
+  }
+
+  const saved = id
+    ? await MachineGroup.findByIdAndUpdate(id, { label, machineRefs, updatedBy: who }, { new: true }).lean()
+    : (await MachineGroup.create({ label, machineRefs, updatedBy: who })).toObject();
+  invalidate('machinegroups');
+
+  AuditLog.create({
+    at: new Date(),
+    user: who,
+    action: id ? 'machine.group.update' : 'machine.group.create',
+    entity: { type: 'machine_group', id: String(saved?._id || ''), label },
+    before: before ? { label: before.label, machineRefs: before.machineRefs } : null,
+    after: { label, machineRefs },
+  }).catch(() => {});
+
+  return ok(res, {
+    ...saved,
+    ...(movedFrom.length ? { movedFrom } : {}),
+    ...(dropped.length ? { dropped } : {}),
+  });
+});
+
+// DELETE /machines/groups/:id — admin only. The machines go straight back to
+// the families their codes spell; nothing about the machines themselves, their
+// dia, their targets or their history is touched.
+export const deleteMachineGroup = asyncHandler(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (!mongoose.isValidObjectId(id)) return fail(res, 404, 'Group not found');
+  const before = await MachineGroup.findById(id).lean();
+  if (!before) return fail(res, 404, 'Group not found');
+
+  await MachineGroup.deleteOne({ _id: id });
+  invalidate('machinegroups');
+
+  const who = { id: String((req.user as { _id?: unknown })?._id || ''), name: (req.user as { name?: string })?.name };
+  AuditLog.create({
+    at: new Date(),
+    user: who,
+    action: 'machine.group.delete',
+    entity: { type: 'machine_group', id, label: before.label },
+    before: { label: before.label, machineRefs: before.machineRefs },
+    after: null,
+  }).catch(() => {});
+
+  return ok(res, { deleted: true, label: before.label, released: before.machineRefs.length });
 });

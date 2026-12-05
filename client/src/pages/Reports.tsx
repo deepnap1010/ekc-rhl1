@@ -20,6 +20,7 @@ import PageHeader from '../components/PageHeader';
 import GlobalFilters, { useGlobalWindow } from '../components/GlobalFilters';
 import { fmtNum, fmtDuration, prettyType, prettyKey } from '../lib/format';
 import { groupMachines } from '../lib/machineOrder';
+import { useMachineGroups } from '../hooks/useMachineGroups';
 import { borrowedFrom } from '../lib/production';
 import { sumActivity } from '../lib/metrics';
 import { liveStatus } from '../lib/machineStatus';
@@ -93,11 +94,15 @@ export default function Reports() {
     enabled: tab === 'reliability' && !!fromISO && !!toISO,
   });
 
-  // Output by FAMILY (cutting, SPG, bottom milling…) — the Dashboard's grouping.
-  const outputByGroup = useMemo(() => groupMachines(rows)
+  // Output by GROUP — the Dashboard's own buckets: the groups an admin made,
+  // and the derived family (cutting, SPG, bottom milling…) for every machine
+  // in none of them. Read from the same list the board reads, so a sheet and
+  // the card it came from can never disagree about what a group holds.
+  const savedGroups = useMachineGroups();
+  const outputByGroup = useMemo(() => groupMachines(rows, savedGroups)
     .map((g) => ({ group: g.label, output: g.machines.reduce((n, m) => n + (m.production ?? 0), 0), machines: g.machines.length }))
     .filter((g) => g.output > 0)
-    .sort((a, b) => b.output - a.output), [rows]);
+    .sort((a, b) => b.output - a.output), [rows, savedGroups]);
   const prodRows = useMemo(() => [...rows].sort((a, b) => (b.production ?? -1) - (a.production ?? -1) || a.code.localeCompare(b.code)), [rows]);
   const downRows = useMemo(() => rows.filter((r) => downOf(r) > 0).sort((a, b) => downOf(b) - downOf(a)), [rows]);
 

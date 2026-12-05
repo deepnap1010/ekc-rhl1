@@ -41,6 +41,10 @@ r.get('/machines/activity', authorize('machines'), machine.machineActivity); // 
 r.get('/machines/metric-averages', authorize('machines'), machine.machineMetricAverages); // many machines, one round trip — MUST stay above /:code
 r.get('/machines/labels', authorize('machines'), machine.listMachineLabels);   // custom names — everyone reads, MUST stay above /:code
 r.put('/machines/:code/label', authorize('machines', 'admin'), machine.setMachineLabel); // …and only an admin writes one
+r.get('/machines/groups', authorize('machines'), machine.listMachineGroups);       // groups an admin made — everyone reads, MUST stay above /:code
+r.post('/machines/groups', authorize('machines', 'admin'), machine.saveMachineGroup);        // …and only an admin makes one
+r.put('/machines/groups/:id', authorize('machines', 'admin'), machine.saveMachineGroup);
+r.delete('/machines/groups/:id', authorize('machines', 'admin'), machine.deleteMachineGroup);
 r.get('/machines/dias', authorize('production'), prod.machineDias); // current dia per machine — MUST stay above /:code
 r.get('/machines/:code', authorize('machines'), machine.getMachine);
 r.get('/machines/:code/hourly', authorize('machines'), machine.machineHourly); // pieces per hour — the target board's bars
