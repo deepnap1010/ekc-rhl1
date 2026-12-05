@@ -116,6 +116,10 @@ export const machineApi = {
       : api.post('/machines/groups', body)) as unknown as Promise<ApiResponse<MachineGroupRow & { movedFrom?: string[]; dropped?: string[] }>>,
   deleteGroup: (id: string) =>
     api.delete(`/machines/groups/${encodeURIComponent(id)}`) as unknown as Promise<ApiResponse<{ deleted: boolean; label: string; released: number }>>,
+  /** Register a machine nobody's collector posts for. Its pieces are typed in
+   *  per shift; nothing is ever recorded about its time. */
+  create: (body: { code: string; name?: string; type?: string; groupId?: string }) =>
+    api.post('/machines', body) as unknown as Promise<ApiResponse<Machine & { group?: string }>>,
   activity: (params: { from: string; to: string }) => get<MachineActivityRow[], ActivityMeta>('/machines/activity', params),
   get: (code: string) => get<Machine>(`/machines/${code}`),
   stats: (code: string, params?: Params) => get<MachineStats>(`/machines/${code}/stats`, params),

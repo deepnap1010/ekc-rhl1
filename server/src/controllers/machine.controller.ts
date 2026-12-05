@@ -1093,3 +1093,68 @@ export const deleteMachineGroup = asyncHandler(async (req, res) => {
 
   return ok(res, { deleted: true, label: before.label, released: before.machineRefs.length });
 });
+
+// POST /machines { code, name?, type?, groupId? } — register a machine nobody's
+// collector posts for.
+//
+// The `machines` collection is otherwise a MIRROR: ingest.controller's bulkWrite
+// upserts it from whatever the plant publishes, and nothing else writes it. A
+// hand-made row is the one exception, and it is marked `manual` so the parts of
+// the app that reason about silence can tell "no collector" apart from "the
+// collector died" — the downtime sweep skips it instead of billing it offline
+// forever.
+//
+// It carries no production of its own. Pieces arrive as correction-book entries
+// (POST /corrections) for a shift, which is also what makes them land on every
+// figure that already reads that book: the cards, the group totals, the
+// reports and the Excel review.
+export const createMachine = asyncHandler(async (req, res) => {
+  const b = req.body as Record<string, unknown>;
+  const code = String(b.code ?? '').trim();
+  if (!code || code.length > 40) return fail(res, 400, 'A machine code of 1—40 characters is required');
+  // The code is the key telemetry would arrive under and the key groups hold,
+  // so it has to survive the same normalisation everything else applies.
+  if (!normRef(code)) return fail(res, 400, 'A machine code needs at least one letter or number');
+
+  // Not just an exact-match check: SPG-06 and SPG06 are the same machine to
+  // every other part of this app, and two rows for one machine would split its
+  // output across two cards.
+  const clash = await Machine.findOne({ $or: [{ code: refMatch(code) }, { machineId: refMatch(code) }] })
+    .select({ code: 1, machineId: 1 }).lean();
+  if (clash) return fail(res, 409, `${clash.code || clash.machineId} already exists`);
+
+  const name = String(b.name ?? '').trim().slice(0, 60);
+  const type = String(b.type ?? '').trim().slice(0, 60);
+  const who = { id: String((req.user as { _id?: unknown })?._id || ''), name: (req.user as { name?: string })?.name || '' };
+
+  const doc = await Machine.create({
+    code, name: name || code, type: type || undefined,
+    // No status. A machine nobody hears from has none, and writing "offline"
+    // here would put a red pill on a machine that is cutting pipe.
+    manual: true, manualBy: who, installedOn: new Date(),
+  });
+
+  // Optional, and deliberately not required: a machine with no group simply
+  // lands on the card its code spells, exactly like every other machine.
+  let group: string | null = null;
+  const groupId = String(b.groupId ?? '').trim();
+  if (groupId && mongoose.isValidObjectId(groupId)) {
+    const g = await MachineGroup.findById(groupId);
+    if (g) {
+      if (!g.machineRefs.some((r) => normRef(r) === normRef(code))) g.machineRefs.push(code);
+      await g.save();
+      group = g.label;
+      invalidate('machinegroups');
+    }
+  }
+
+  AuditLog.create({
+    at: new Date(), user: who,
+    action: 'machine.create',
+    entity: { type: 'machine', id: code, label: name || code },
+    before: null,
+    after: { code, name: name || code, type: type || null, manual: true, group },
+  }).catch(() => {});
+
+  return ok(res, { ...doc.toObject(), ...(group ? { group } : {}) });
+});

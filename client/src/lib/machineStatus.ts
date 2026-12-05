@@ -108,6 +108,10 @@ export function liveStatus(
   // The NEWER of the two timestamps, not tick-first: a socket that dropped ten
   // minutes ago holds a frozen tick, and letting it out-vote a fresh list doc
   // would flip a healthy, polling fleet to Signal Lost.
+  // Hand-made machine, never heard from: it has no status and is not waiting
+  // for one. "Signal Lost" on a machine that has no signal to lose reads as a
+  // fault; "Manual" says what is actually true.
+  if ((m as { manual?: boolean }).manual && !m.lastReadingAt && !tick?.lastReadingAt) return 'manual';
   const tickAt = Date.parse(tick?.lastReadingAt ?? '') || 0;
   const docAt = Date.parse(String(m.lastReadingAt ?? '')) || 0;
   return effectiveStatus(

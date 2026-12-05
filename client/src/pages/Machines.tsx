@@ -2,7 +2,7 @@
 import { useEffect, useReducer, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
-import { Search, Filter, Layers, Activity, Pause, Square, ArrowRight, Calendar, X, Pencil, Eye, Ruler, Waypoints, Wrench, type LucideIcon } from 'lucide-react';
+import { Search, Filter, Layers, Activity, Pause, Square, ArrowRight, Calendar, X, Pencil, Eye, Ruler, Waypoints, Wrench, Hash, PlusCircle, type LucideIcon } from 'lucide-react';
 import { machineApi , productionApi } from '../api/endpoints';
 import { StatusPill, TimeStat } from '../components/ui';
 import Sparkline from '../components/Sparkline';
@@ -16,6 +16,7 @@ import { useAuthStore } from '../store/auth';
 import { AssignDiaModal, useDiaControl } from '../components/machine/AssignDia';
 import DiaTraceModal from '../components/machine/DiaTraceModal';
 import CorrectionModal from '../components/machine/CorrectionModal';
+import { AddMachineModal, ManualProductionModal } from '../components/machine/ManualMachine';
 import { isFurnaceRef, temperatureNow } from '../lib/temperature';
 import { processCompare } from '../lib/machineOrder';
 import { statusCounts, liveStatus, isStale, collectorNote, linkUnstable, liveRecent } from '../lib/machineStatus';
@@ -117,6 +118,10 @@ export default function Machines() {
   // is the same window the machine's own page uses, so a card and the page it
   // opens can never disagree.
   const { shifts: cfgShifts, breaks: cfgBreaks, defaultWindow } = useAppConfig();
+  // A machine with no collector is REGISTERED here, not discovered — so the
+  // button lives beside the list it adds to.
+  const canAddMachine = useAuthStore((s) => s.can)('machines', 'admin');
+  const [addOpen, setAddOpen] = useState(false);
   const [shiftName, setShiftName] = useState('');
   const [shiftPicked, setShiftPicked] = useState(false);
   const runningShift = defaultWindow === 'shift' ? currentShift(cfgShifts) : null;
@@ -231,7 +236,16 @@ export default function Machines() {
           ? `${counts.total} machines · ${fmtTime(from)} → ${fmtTime(to)}`
           : `${counts.total} registered · ${winLabel}${shiftName && !shiftPicked ? ' (running now)' : ''}`}
         live={Object.keys(live).length}
+        right={canAddMachine ? (
+          <button onClick={() => setAddOpen(true)}
+            title="Register a machine with no collector on it"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-steel hover:text-accent border border-line hover:border-accent/40 rounded-lg px-2.5 py-1.5">
+            <PlusCircle size={14} /> Add machine
+          </button>
+        ) : undefined}
       />
+
+      {addOpen && <AddMachineModal onClose={() => setAddOpen(false)} />}
 
       {paramsFor && (
         <ParametersModal
@@ -539,6 +553,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   // Any of its permissions opens the book; the modal itself knows which.
   const [correctOpen, setCorrectOpen] = useState(false);
   const canOf = useAuthStore((st) => st.can);
+  const isManual = !!machine.manual;
   const canWriteCorrection = canOf('corrections', 'create');
   const canCorrect = canWriteCorrection || canOf('corrections', 'view') || canOf('corrections', 'delete');
   const canSetDia = useDiaControl().any;   // assign now, or schedule — the modal knows which
@@ -837,15 +852,23 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
           >
             View History <ArrowRight size={11} className="transition-transform group-hover:translate-x-0.5" />
           </span>
+          {/* A hand-made machine has nothing recorded to CORRECT — the entry
+              IS the record. Same book underneath, but a form with one field,
+              because runtime and idle are not things anybody can answer for a
+              machine with no signal on it. */}
           {canCorrect && (
             <span
               role="button" tabIndex={0}
               onClick={(e) => { e.preventDefault(); e.stopPropagation(); setCorrectOpen(true); }}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); setCorrectOpen(true); } }}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-line text-steel hover:text-accent hover:border-accent/40 font-medium transition-colors cursor-pointer"
-              title={canWriteCorrection ? 'Correct what this machine really did over a period' : 'The error-correction book for this machine'}
+              title={isManual
+                ? 'Enter what this machine made, a shift at a time'
+                : (canWriteCorrection ? 'Correct what this machine really did over a period' : 'The error-correction book for this machine')}
             >
-              <Wrench size={11} /> {canWriteCorrection ? 'Correct' : 'Corrections'}
+              {isManual
+                ? <><Hash size={11} /> Production</>
+                : <><Wrench size={11} /> {canWriteCorrection ? 'Correct' : 'Corrections'}</>}
             </span>
           )}
           <span
@@ -862,10 +885,12 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
     </Link>
     {diaOpen && <AssignDiaModal code={String(code).toUpperCase()} current={assignment ?? null} onClose={() => setDiaOpen(false)} />}
     {traceOpen && <DiaTraceModal code={String(code).toUpperCase()} onClose={() => setTraceOpen(false)} />}
-    {correctOpen && (
-      <CorrectionModal code={String(code)} name={String(customName || nameLabel || code)}
-        from={dayFrom || new Date(new Date().setHours(0, 0, 0, 0)).toISOString()} to={dayTo || new Date().toISOString()}
-        onClose={() => setCorrectOpen(false)} />
+    {correctOpen && (isManual
+      ? <ManualProductionModal code={String(code)} name={String(customName || nameLabel || code)}
+          onClose={() => setCorrectOpen(false)} />
+      : <CorrectionModal code={String(code)} name={String(customName || nameLabel || code)}
+          from={dayFrom || new Date(new Date().setHours(0, 0, 0, 0)).toISOString()} to={dayTo || new Date().toISOString()}
+          onClose={() => setCorrectOpen(false)} />
     )}
     </>
   );

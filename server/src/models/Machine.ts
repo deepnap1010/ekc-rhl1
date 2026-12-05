@@ -26,6 +26,15 @@ export interface IMachine {
   // counterpart to the field above, and the one that decides whether a blind
   // reading is allowed to speak: see ingest.controller's LIVE_GRACE_MS.
   lastLiveReadingAt?: Date;
+  // Nobody's collector posts for this one — somebody typed it in. The plant
+  // has machines with no PLC on them; they still make pieces, and a card that
+  // cannot show those pieces makes the section's total wrong. Its production
+  // arrives as entries in the correction book, per shift, and it is skipped by
+  // the downtime sweep: with no signal there is no honest thing to say about
+  // its running, idle or stopped time, so the app says nothing rather than
+  // inventing a number or painting it Signal Lost forever.
+  manual?: boolean;
+  manualBy?: { id?: string; name?: string };
   thresholds?: Record<string, unknown>;
   ratedCapacity?: number;
   oee?: number;
@@ -54,6 +63,9 @@ const machineSchema = new mongoose.Schema<IMachine>(
     linkLastSilentAt:  { type: Date },
     lastLiveReadingAt: { type: Date },
     thresholds:        { type: mongoose.Schema.Types.Mixed, default: {} }, // e.g. { temperatureMax: 1250 }
+
+    manual:   { type: Boolean },
+    manualBy: { id: String, name: String },
 
     ratedCapacity: { type: Number },
     oee:           { type: Number },   // Overall Equipment Effectiveness (%)

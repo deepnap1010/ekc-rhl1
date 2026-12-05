@@ -193,6 +193,13 @@ export async function sweepDowntime(): Promise<void> {
     for (const m of machines) {
       const ref = m.code || m.machineId || String(m._id);
       if (!ref) continue;
+      // A hand-made machine has no collector, so every sweep would read it as
+      // OFFLINE and bill it a span that never closes — a machine that makes
+      // pieces, painted Signal Lost for the rest of its life. Nothing is known
+      // about its time, so nothing is recorded about its time. The guard lifts
+      // by itself the day a collector is wired to it and readings start
+      // arriving, without anybody remembering to come back here.
+      if ((m as { manual?: boolean }).manual && !m.lastReadingAt) continue;
       // The short-idle rule is applied ONCE, here, and both writers below are
       // fed its answer. The engine's standing promise is that downtime_reports
       // and machine_events come from one transition detector; deciding this

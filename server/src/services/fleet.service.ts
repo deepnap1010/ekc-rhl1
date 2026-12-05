@@ -30,6 +30,10 @@ interface FleetDoc {
 // the machine may be fine, but its signal is gone.
 const NETWORK_LOST_MS = 10 * 60_000;
 function derivedStatus(d: FleetDoc): string {
+  // A machine nobody's collector posts for has no status and never will. It is
+  // not offline — nothing is wrong with it — and counting it in the offline
+  // tile reads as a machine that is down to anybody glancing at the fleet.
+  if ((d as { manual?: boolean }).manual && !d.lastReadingAt) return 'manual';
   const raw = normalizeStatus(d.status || 'offline').toLowerCase();
   if (raw === 'offline') return raw;
   const seen = d.lastReadingAt || d.lastSeenAt || d._latestRow?.timestamp || null;

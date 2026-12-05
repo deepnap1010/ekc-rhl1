@@ -154,6 +154,9 @@ export interface MachineRegister { key: string; value: MetricValue; }
 export interface MachineLatestInfo { ts?: string | null; hasData?: boolean; namedCount?: number; registerCount?: number; ioCount?: number; faultCount?: number; }
 
 export interface Machine {
+  /** Registered by hand — no collector posts for it. Its pieces are typed in
+   *  per shift and nothing is recorded about its running or idle time. */
+  manual?: boolean;
   _id: string;
   name?: string;
   code?: string;
