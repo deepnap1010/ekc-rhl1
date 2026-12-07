@@ -2,7 +2,7 @@
 import { useEffect, useReducer, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
-import { Search, Filter, Layers, Activity, Pause, Square, ArrowRight, Calendar, X, Pencil, Eye, Ruler, Waypoints, Wrench, Hash, PlusCircle, type LucideIcon } from 'lucide-react';
+import { Search, Filter, Layers, Activity, Pause, Square, ArrowRight, Calendar, X, Pencil, Eye, Ruler, Waypoints, Wrench, Hash, PlusCircle, Trash2, type LucideIcon } from 'lucide-react';
 import { machineApi , productionApi } from '../api/endpoints';
 import { StatusPill, TimeStat } from '../components/ui';
 import Sparkline from '../components/Sparkline';
@@ -16,7 +16,7 @@ import { useAuthStore } from '../store/auth';
 import { AssignDiaModal, useDiaControl } from '../components/machine/AssignDia';
 import DiaTraceModal from '../components/machine/DiaTraceModal';
 import CorrectionModal from '../components/machine/CorrectionModal';
-import { AddMachineModal, ManualProductionModal } from '../components/machine/ManualMachine';
+import { AddMachineModal, ManualProductionModal, DeleteMachineModal } from '../components/machine/ManualMachine';
 import { isFurnaceRef, temperatureNow } from '../lib/temperature';
 import { processCompare } from '../lib/machineOrder';
 import { statusCounts, liveStatus, isStale, collectorNote, linkUnstable, liveRecent } from '../lib/machineStatus';
@@ -554,6 +554,15 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   const [correctOpen, setCorrectOpen] = useState(false);
   const canOf = useAuthStore((st) => st.can);
   const isManual = !!machine.manual;
+  // Only offered where it can actually work. Ingest upserts a document for
+  // every id that posts, so deleting a machine that is still reporting brings
+  // it straight back — the server refuses that, and the button does not
+  // pretend otherwise by appearing. A hand-made machine has no collector to
+  // outlive it; a Signal Lost one has been silent past the same 10 minutes
+  // the server measures.
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const canRemove = canOf('machines', 'admin')
+    && (isManual || status === 'network' || !machine.lastReadingAt);
   const canWriteCorrection = canOf('corrections', 'create');
   const canCorrect = canWriteCorrection || canOf('corrections', 'view') || canOf('corrections', 'delete');
   const canSetDia = useDiaControl().any;   // assign now, or schedule — the modal knows which
@@ -880,9 +889,26 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
           >
             <Eye size={11} /> Parameters
           </span>
+          {canRemove && (
+            <span
+              role="button" tabIndex={0}
+              onClick={(e) => { e.preventDefault(); e.stopPropagation(); setDeleteOpen(true); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); setDeleteOpen(true); } }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-line text-steel hover:text-stopped hover:border-stopped/40 font-medium transition-colors cursor-pointer"
+              title={isManual
+                ? 'Remove this hand-made machine'
+                : 'Remove this machine — it has been silent long enough that nothing will re-create it'}
+            >
+              <Trash2 size={11} /> Remove
+            </span>
+          )}
         </span>
       </div>
     </Link>
+    {deleteOpen && (
+      <DeleteMachineModal code={String(code)} name={String(customName || nameLabel || code)}
+        onClose={() => setDeleteOpen(false)} />
+    )}
     {diaOpen && <AssignDiaModal code={String(code).toUpperCase()} current={assignment ?? null} onClose={() => setDiaOpen(false)} />}
     {traceOpen && <DiaTraceModal code={String(code).toUpperCase()} onClose={() => setTraceOpen(false)} />}
     {correctOpen && (isManual

@@ -24,6 +24,11 @@ import { cached, invalidate } from '../utils/cache.js';
 import { readingSignature, pickColumns } from '../utils/history.js';
 import { MachineLabel } from '../models/MachineLabel.js';
 import { MachineGroup, type IMachineGroup } from '../models/MachineGroup.js';
+import { MachineAssignment } from '../models/MachineAssignment.js';
+import { ScheduledAssignment } from '../models/ScheduledAssignment.js';
+import { CounterKeyMemo } from '../models/CounterKeyMemo.js';
+import { OperatorSession } from '../models/OperatorSession.js';
+import { invalidateProductionReads } from '../utils/prodclass.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { refMatch, normRef } from '../utils/machineRef.js';
 import { excludedPiecesBy } from '../utils/prodclass.js';
@@ -1157,4 +1162,91 @@ export const createMachine = asyncHandler(async (req, res) => {
   }).catch(() => {});
 
   return ok(res, { ...doc.toObject(), ...(group ? { group } : {}) });
+});
+
+// DELETE /machines/:code — take a machine off the system.
+//
+// The hard part is not the delete, it is that `machines` is a MIRROR:
+// ingest.controller's bulkWrite UPSERTS a document for every machineId that
+// posts. Delete a machine whose collector is alive and it is back within
+// seconds, which is why a mongosh delete has been tried here before and the
+// machine kept returning. So a machine that is still being heard from is
+// REFUSED, with the thing that actually has to happen first: stop its
+// collector, or pin the id in INGEST_BIND.
+//
+// Once the document is gone the machine is gone everywhere: computeActivity
+// drives every board, report and plant total from Machine.find, and the
+// downtime and telemetry reads are all scoped to the refs it returns. Nothing
+// walks those collections on its own.
+//
+// What it does NOT delete: the readings, the spans, the event log and the
+// correction book. They are the record of what happened, deleting them cannot
+// be undone, and with no machine document nothing reads them. The app-owned
+// settings DO go, because those are ours and a code that comes back later must
+// not inherit a dia, a name or a counter key chosen for a different machine.
+const LIVE_MS = 10 * 60_000;   // the Signal-Lost rule the pills and the sweep use
+
+export const deleteMachine = asyncHandler(async (req, res) => {
+  const raw = String(req.params.code || '').trim();
+  const m = await Machine.findOne({ $or: [{ code: refMatch(raw) }, { machineId: refMatch(raw) }] }).lean();
+  if (!m) return fail(res, 404, 'Machine not found');
+  const ref = String(m.code || m.machineId || raw);
+
+  const seen = m.lastReadingAt || m.lastSeenAt;
+  const silentFor = seen ? Date.now() - new Date(seen).getTime() : Infinity;
+  if (silentFor < LIVE_MS) {
+    return fail(res, 409,
+      `${ref} is still reporting — deleting it now would bring it straight back on its next reading. `
+      + 'Stop its collector first, or pin the id in INGEST_BIND, then try again.');
+  }
+
+  const who = { id: String((req.user as { _id?: unknown })?._id || ''), name: (req.user as { name?: string })?.name || '' };
+  const q = { machineRef: refMatch(ref) };
+
+  // Every id this machine has ever answered to — a collector that posted under
+  // both `code` and `machineId` leaves rows under each, and a half-cleaned
+  // machine is worse than an uncleaned one.
+  const both = [m.code, m.machineId].filter(Boolean).map(String);
+  const anyRef = both.length > 1 ? { machineRef: { $in: both.map((x) => refMatch(x)) } } : q;
+
+  const [labels, assigns, scheduled, memos, sessions, groups] = await Promise.all([
+    MachineLabel.deleteMany(anyRef),
+    MachineAssignment.deleteMany(anyRef),
+    ScheduledAssignment.deleteMany(anyRef),
+    CounterKeyMemo.deleteMany(anyRef),
+    OperatorSession.deleteMany(anyRef),
+    // A group holding a machine that no longer exists would keep its name in
+    // the picker forever: saveMachineGroup drops refs it cannot resolve, but
+    // only when somebody next edits that group.
+    MachineGroup.updateMany(
+      { machineRefs: { $in: both } },
+      { $pull: { machineRefs: { $in: both } } },
+    ),
+  ]);
+
+  await Machine.deleteOne({ _id: m._id });
+
+  invalidate('machinegroups');
+  invalidateProductionReads();   // every cached figure counted this machine
+
+  AuditLog.create({
+    at: new Date(), user: who,
+    action: 'machine.delete',
+    entity: { type: 'machine', id: ref, label: ref },
+    before: { code: m.code, machineId: m.machineId, name: m.name, status: m.status, lastReadingAt: m.lastReadingAt },
+    after: null,
+  }).catch(() => {});
+
+  return ok(res, {
+    deleted: true,
+    code: ref,
+    removed: {
+      labels: labels.deletedCount ?? 0,
+      assignments: assigns.deletedCount ?? 0,
+      scheduled: scheduled.deletedCount ?? 0,
+      counterKeys: memos.deletedCount ?? 0,
+      operatorSessions: sessions.deletedCount ?? 0,
+      groups: groups.modifiedCount ?? 0,
+    },
+  });
 });

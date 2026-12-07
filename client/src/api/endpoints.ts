@@ -120,6 +120,13 @@ export const machineApi = {
    *  per shift; nothing is ever recorded about its time. */
   create: (body: { code: string; name?: string; type?: string; groupId?: string }) =>
     api.post('/machines', body) as unknown as Promise<ApiResponse<Machine & { group?: string }>>,
+  /** Take a machine off the system. Refused while its collector is still
+   *  posting — ingest would upsert it straight back. */
+  remove: (code: string) =>
+    api.delete(`/machines/${encodeURIComponent(code)}`) as unknown as Promise<ApiResponse<{
+      deleted: boolean; code: string;
+      removed: { labels: number; assignments: number; scheduled: number; counterKeys: number; operatorSessions: number; groups: number };
+    }>>,
   activity: (params: { from: string; to: string }) => get<MachineActivityRow[], ActivityMeta>('/machines/activity', params),
   get: (code: string) => get<Machine>(`/machines/${code}`),
   stats: (code: string, params?: Params) => get<MachineStats>(`/machines/${code}/stats`, params),

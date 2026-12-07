@@ -19,7 +19,8 @@
 // really did" would eventually disagree.
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { PlusCircle, Boxes, Check, RotateCcw, Hash } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { PlusCircle, Boxes, Check, RotateCcw, Hash, Trash2, AlertTriangle } from 'lucide-react';
 import Modal from '../Modal';
 import { machineApi, correctionApi } from '../../api/endpoints';
 import { useMachineGroups } from '../../hooks/useMachineGroups';
@@ -248,6 +249,73 @@ export function ManualProductionModal({ code, name, onClose }: {
               did it, because a figure that changed twice has to be explainable twice.
             </p>
           )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ── take one off the system ──────────────────────────────────────
+// Typing the code is not ceremony. The button sits in a row of machine cards
+// on a shop-floor screen, and the thing it does cannot be undone from the UI.
+export function DeleteMachineModal({ code, name, onClose }: {
+  code: string; name?: string; onClose: () => void;
+}): JSX.Element {
+  const qc = useQueryClient();
+  const nav = useNavigate();
+  const [typed, setTyped] = useState('');
+  const [busy, setBusy] = useState(false);
+  const armed = typed.trim().toUpperCase() === code.trim().toUpperCase();
+
+  const go = async (): Promise<void> => {
+    if (!armed) return;
+    setBusy(true);
+    try {
+      await machineApi.remove(code);
+      await qc.invalidateQueries({ queryKey: ['machines'] });
+      await qc.invalidateQueries({ queryKey: ['machine-groups'] });
+      toast.success(`${name || code} removed`);
+      onClose();
+      nav('/machines');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not remove the machine');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal icon={Trash2} onClose={onClose} maxW="max-w-lg" title={`Remove ${name || code}`}
+      subtitle="It comes off every board, report and plant total.">
+      <div className="space-y-4">
+        <div className="rounded-lg bg-stopped/5 border border-stopped/20 p-3 flex items-start gap-2">
+          <AlertTriangle size={15} className="text-stopped mt-0.5 shrink-0" />
+          <div className="text-xs text-primary space-y-1.5 min-w-0">
+            <p>
+              <span className="font-semibold">If its collector is still running, this will not hold.</span>{' '}
+              Ingest re-creates a machine for any id that posts, so it would be back within seconds. The
+              server refuses the delete while the machine is still being heard from.
+            </p>
+            <p className="text-steel">
+              Removed with it: its name, its group membership, its dia assignments and its counter key.
+              Kept: its readings, spans and corrections — the record of what happened, which nothing
+              reads once the machine is gone.
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <div className="label mb-1.5">Type <span className="data text-primary">{code}</span> to confirm</div>
+          <input className="input" autoFocus value={typed} onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && armed) go(); }} placeholder={code} />
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
+          <button onClick={onClose} className="text-xs text-steel hover:text-primary px-2">Cancel</button>
+          <button onClick={go} disabled={!armed || busy}
+            className="inline-flex items-center gap-1.5 bg-stopped text-white text-sm font-semibold px-3.5 py-2 rounded-lg disabled:opacity-40">
+            <Trash2 size={14} /> {busy ? 'Removing…' : 'Remove machine'}
+          </button>
         </div>
       </div>
     </Modal>

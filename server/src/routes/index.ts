@@ -37,6 +37,7 @@ r.get('/dashboard/rankings', authorize('dashboard'), dash.rankings); // per-mach
 // Machines (read-only) — identified by code
 r.get('/machines', authorize('machines'), machine.listMachines);
 r.post('/machines', authorize('machines', 'admin'), machine.createMachine);   // a machine nobody's collector posts for
+r.delete('/machines/:code', authorize('machines', 'admin'), machine.deleteMachine);  // … and the way back off the system
 r.get('/machines/summary', authorize('machines'), machine.machineSummary);
 r.get('/machines/activity', authorize('machines'), machine.machineActivity); // historical range view (read-only)
 r.get('/machines/metric-averages', authorize('machines'), machine.machineMetricAverages); // many machines, one round trip — MUST stay above /:code
