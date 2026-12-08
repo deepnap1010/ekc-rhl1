@@ -1,6 +1,6 @@
 // Self-check for the grouping rules. Run: npx --prefix server tsx client/src/lib/machineOrder.check.ts
 // (no test runner in this project — plain asserts, one file, runnable anywhere)
-import { groupOf, groupMachines, canonicalFamily, familySpellings, flowCompare, processCompare } from './machineOrder';
+import { groupOf, groupMachines, canonicalFamily, familySpellings, flowCompare, processCompare, orderCards } from './machineOrder';
 import type { SavedGroup } from './machineOrder';
 
 const eq = (what: string, got: unknown, want: unknown): void => {
@@ -135,5 +135,17 @@ eq('the grid follows the same sequence',
 eq('a machine the list does not mention sorts after the ones it does',
   [...plant, { code: 'ROBOARM07' }].sort(flowCompare({ groups: [], machines: ['ROBOARM07', 'CNC1'] })).map((m) => m.code).slice(0, 3),
   ['ROBOARM07', 'CNC1', 'CUTTINGMACHINE05']);
+
+// A board that draws two kinds of card — the group cards, then the furnaces'
+// heat cards — merges them through one rule: pinned cards first, as pinned;
+// the rest trail in the order they came. Nothing pinned = the list as given.
+const twoKinds = [{ key: 'CNC', kind: 'group' }, { key: 'SPG', kind: 'group' }, { key: 'QUENCHINGFURNACE', kind: 'heat' }];
+eq('nothing pinned leaves the cards as they came', orderCards(twoKinds, null).map((c) => c.key), ['CNC', 'SPG', 'QUENCHINGFURNACE']);
+eq('a heat card pinned first leads the board',
+  orderCards(twoKinds, { groups: ['QUENCHINGFURNACE', 'CNC'], machines: [] }).map((c) => c.key),
+  ['QUENCHINGFURNACE', 'CNC', 'SPG']);
+eq('a card pinned among the unpinned keeps them in their order',
+  orderCards(twoKinds, { groups: ['SPG'], machines: [] }).map((c) => c.key), ['SPG', 'CNC', 'QUENCHINGFURNACE']);
+eq('the list it came from is untouched', twoKinds.map((c) => c.key), ['CNC', 'SPG', 'QUENCHINGFURNACE']);
 
 console.log('machineOrder: all checks passed');

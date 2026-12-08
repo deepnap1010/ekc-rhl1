@@ -192,10 +192,17 @@ export function groupMachines<T extends Orderable>(
   const cards = [...by.values()];
   const cmp = flowCompare(order);
   if (cmp !== processCompare) for (const c of cards) c.machines.sort(cmp);
+  return orderCards(cards, order);
+}
+
+/** Lay cards out in the pinned order: pinned cards first, as pinned; the rest
+ *  keep the place they came in. Stable, so with nothing pinned the list comes
+ *  back as it was. A board that draws two kinds of card — the group cards and
+ *  the furnaces' heat cards — merges them through this, so one sequence
+ *  places every card whatever shape it is drawn in. */
+export function orderCards<T extends { key: string }>(cards: T[], order?: OrderPrefs | null): T[] {
   const rank = ranks(order?.groups, (s) => s);
   if (!rank.size) return cards;
-  // Pinned cards first, in their pinned order; the rest keep the place their
-  // first machine gave them. Stable: a tie falls back to the original index.
   return cards
     .map((card, i) => ({ card, i, r: rank.get(card.key) ?? UNPINNED }))
     .sort((a, b) => (a.r === b.r ? a.i - b.i : a.r < b.r ? -1 : 1))

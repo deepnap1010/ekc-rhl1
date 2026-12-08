@@ -29,7 +29,7 @@ import { machineApi, productionApi } from '../api/endpoints';
 import { useAppConfig } from '../hooks/useAppConfig';
 import { useAuthStore } from '../store/auth';
 import { windowNetMs, targetUnits, fmtTarget, fmtProcessing, hourlyRate, secToMinPerPc } from '../lib/targets';
-import { flowCompare, groupMachines } from '../lib/machineOrder';
+import { flowCompare, groupMachines, orderCards, type OrderPrefs } from '../lib/machineOrder';
 import { useMachineGroups, useMachineOrder } from '../hooks/useMachineGroups';
 import { isFurnaceRef } from '../lib/temperature';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
@@ -92,8 +92,28 @@ interface GroupTargets {
   // rendered as the same thing. They stay out of the attainment arithmetic and
   // in everything that counts machines.
   unmeasured: UnmeasuredRow[];
+  // Every machine of the group, scored or not, in the group's ORDER — the one
+  // list the opened group, its dots and its attention line draw from. The two
+  // lists above are for arithmetic; drawing them one after the other put the
+  // one CNC with a dia at the head of the row whatever the admin had pinned.
+  slots: GroupSlot[];
 }
 interface UnmeasuredRow { row: MachineActivityRow; reason: string }
+// One machine of a group as the opened group draws it: scored or not, in the
+// group's own order.
+type GroupSlot = { kind: 'scored'; t: TargetRow } | { kind: 'unmeasured'; u: UnmeasuredRow };
+const slotRow = (s: GroupSlot): MachineActivityRow => (s.kind === 'scored' ? s.t.row : s.u.row);
+// One card of the board, either kind, placed by the admin's pinned sequence.
+// A heat card carries its group's own key, so the one list in Settings → Order
+// places both: "Quenching Furnace" is one card to the admin, whichever shape
+// the board draws it in.
+type BoardCard = { kind: 'group'; key: string; g: GroupTargets } | { kind: 'heat'; key: string; g: HeatGroup };
+function boardCards(groups: GroupTargets[], heat: HeatGroup[], order: OrderPrefs | null): BoardCard[] {
+  return orderCards<BoardCard>([
+    ...groups.map((g): BoardCard => ({ kind: 'group', key: g.key, g })),
+    ...heat.map((g): BoardCard => ({ kind: 'heat', key: g.key.replace(/^heat:/, ''), g })),
+  ], order);
+}
 
 // Attainment (actual/target) drives every color on the board:
 // below 50% red · 50–90% orange · above 90% green.
@@ -312,12 +332,21 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     const byRow = new Map(targets.map((t) => [t.row, t]));
     const byUn = new Map(unmeasured.map((u) => [u.row, u]));
     return groupMachines([...targets.map((t) => t.row), ...unmeasured.map((u) => u.row)], savedGroups, order)
-      .map((g) => ({
-        key: g.key,
-        label: g.label,
-        targets: g.machines.map((m) => byRow.get(m)).filter(Boolean) as TargetRow[],
-        unmeasured: g.machines.map((m) => byUn.get(m)).filter(Boolean) as UnmeasuredRow[],
-      }));
+      .map((g) => {
+        // One slot per machine, in the order the card holds them — scored and
+        // unscored side by side, exactly as Settings → Order lists them. The
+        // two typed lists are cut from the same walk, so they agree with it.
+        const slots: GroupSlot[] = [];
+        const scored: TargetRow[] = [];
+        const unscored: UnmeasuredRow[] = [];
+        for (const m of g.machines) {
+          const t = byRow.get(m);
+          const u = byUn.get(m);
+          if (t) { slots.push({ kind: 'scored', t }); scored.push(t); }
+          else if (u) { slots.push({ kind: 'unmeasured', u }); unscored.push(u); }
+        }
+        return { key: g.key, label: g.label, targets: scored, unmeasured: unscored, slots };
+      });
   }, [targets, unmeasured, savedGroups, order]);
 
   // Nothing should reach this any more — every machine now lands on a group
@@ -351,6 +380,12 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     () => groups.filter((g) => g.targets.length === 1 && g.unmeasured.length === 0).map((g) => g.targets[0]),
     [groups],
   );
+  // Group cards and heat cards share ONE board, so they take ONE order. The
+  // furnaces' cards are a second kind drawn from a second list, and they used
+  // to trail every group card whatever Settings → Order said: a furnace pinned
+  // fourth still sat last. Nothing pinned keeps the heat cards trailing.
+  const adminCards = useMemo(() => boardCards(groups, heatGroups, order), [groups, heatGroups, order]);
+  const operatorCards = useMemo(() => boardCards(grouped, heatGroups, order), [grouped, heatGroups, order]);
 
   const open = openGroup ? groups.find((g) => g.key === openGroup) ?? null : null;
   // A group that vanished from the data (window change, refetch) must not
@@ -505,14 +540,19 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
           <div className="grid lg:grid-cols-[260px_1fr] gap-4">
             <GroupSummary g={open} windowMs={effWindowMs} />
             <div className="grid sm:grid-cols-2 2xl:grid-cols-3 gap-3 content-start">
-              {open.targets.map((t) => (
-                <MachineTargetCard key={t.row.code} t={t} onOpen={() => setOpenForCode(t.row.code)} />
-              ))}
-              {/* The rest of the family, after the ones that can be scored. */}
-              {open.unmeasured.map((u) => (
-                <UnmeasuredMachineCard key={u.row.code} r={u.row} reason={u.reason} windowLabel={effLabel}
-                  onOpen={() => setOpenForCode(u.row.code)} />
-              ))}
+              {/* In the group's own order — a machine with a dia sits where
+                  the admin placed it, not ahead of the ones without one. */}
+              {open.slots.map((s) => {
+                if (s.kind === 'scored') {
+                  const { t } = s;
+                  return <MachineTargetCard key={t.row.code} t={t} onOpen={() => setOpenForCode(t.row.code)} />;
+                }
+                const { u } = s;
+                return (
+                  <UnmeasuredMachineCard key={u.row.code} r={u.row} reason={u.reason} windowLabel={effLabel}
+                    onOpen={() => setOpenForCode(u.row.code)} />
+                );
+              })}
             </div>
           </div>
         </div>
@@ -520,13 +560,11 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
         /* ── OPERATOR — families they hold more than one of become group cards;
             a family holding just one of their machines stays a full board. ── */
         <div className="space-y-4">
-          {(grouped.length > 0 || heatGroups.length > 0) && (
+          {operatorCards.length > 0 && (
             <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">
-              {grouped.map((g) => (
-                <GroupCard key={g.key} g={g} onOpen={() => setOpenGroup(g.key)} />
-              ))}
-              {heatGroups.map((g) => (
-                <HeatGroupCard key={g.key} g={g} onOpen={() => setOpenGroup(g.key)} />
+              {operatorCards.map((c) => (c.kind === 'group'
+                ? <GroupCard key={c.g.key} g={c.g} onOpen={() => setOpenGroup(c.g.key)} />
+                : <HeatGroupCard key={c.g.key} g={c.g} onOpen={() => setOpenGroup(c.g.key)} />
               ))}
             </div>
           )}
@@ -541,11 +579,9 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
       ) : (
         /* ── ADMIN — one card per group ── */
         <div className="grid sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
-          {groups.map((g) => (
-            <GroupCard key={g.key} g={g} onOpen={() => setOpenGroup(g.key)} />
-          ))}
-          {heatGroups.map((g) => (
-            <HeatGroupCard key={g.key} g={g} onOpen={() => setOpenGroup(g.key)} />
+          {adminCards.map((c) => (c.kind === 'group'
+            ? <GroupCard key={c.g.key} g={c.g} onOpen={() => setOpenGroup(c.g.key)} />
+            : <HeatGroupCard key={c.g.key} g={c.g} onOpen={() => setOpenGroup(c.g.key)} />
           ))}
         </div>
       )}
@@ -841,7 +877,7 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
   // The dots and the machine count take the whole family; the percentage takes
   // only what can be scored. An unmeasurable machine rendered as 0% would read
   // as the worst performer on the floor when it is simply not being counted.
-  const allRows = [...g.targets.map((t) => t.row), ...g.unmeasured.map((u) => u.row)];
+  const allRows = g.slots.map(slotRow);
   // Pieces made by machines this board cannot SCORE. "Part produced" sums only
   // the scorable ones, which is right for an attainment card and reads as a
   // flat lie when every machine in the family is unscored: Neckdrilling said
@@ -938,7 +974,7 @@ function GroupSummary({ g, windowMs }: { g: GroupTargets; windowMs: number }): J
   // while the health strip takes the whole family — the card just promised
   // "SPG-06 needs attention"; the summary must not answer "all fine".
   const scorable = g.targets.length > 0;
-  const allRows = [...g.targets.map((t) => t.row), ...g.unmeasured.map((u) => u.row)];
+  const allRows = g.slots.map(slotRow);
   // Same as the card this was opened from: pieces we can count but not score,
   // and the headline they belong in when nothing here has a dia.
   const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
