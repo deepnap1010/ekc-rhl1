@@ -12,17 +12,26 @@
 // machine is summed on and nothing else, so deleting one puts every machine
 // straight back on the family its code spells with nothing lost.
 //
+// It also decides the ORDER: where each card sits on the Dashboard and where
+// each machine sits on its card (the Order panel; stored in
+// app_config.machineOrder). One sequence for both kinds of card, read by the
+// Dashboard, the Machines page and every machine picker, so they agree.
+//
 // NOT the same "stage" as Dia & Stages. There is deliberately no stage layer
 // here: that word already means a dia's cycle time and a process-stage tag in
 // this app, and a third meaning would be read as one of the other two.
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Boxes, Plus, Pencil, Trash2, Search, X, AlertTriangle, Layers, Check } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Boxes, Plus, Pencil, Trash2, Search, X, AlertTriangle, Layers, Check,
+  ArrowUp, ArrowDown, ChevronRight, ListOrdered, RotateCcw,
+} from 'lucide-react';
 import Modal from './Modal';
-import { machineApi } from '../api/endpoints';
-import { useMachineGroups, useSaveMachineGroup, useDeleteMachineGroup } from '../hooks/useMachineGroups';
+import { machineApi, configApi } from '../api/endpoints';
+import { useMachineGroups, useSaveMachineGroup, useDeleteMachineGroup, useMachineOrder } from '../hooks/useMachineGroups';
+import { useAppConfig } from '../hooks/useAppConfig';
 import { useMachineName } from '../lib/machineName';
-import { groupMachines, processCompare } from '../lib/machineOrder';
+import { groupMachines, flowCompare, type OrderPrefs } from '../lib/machineOrder';
 import { statusStyle } from '../lib/format';
 import { useAuthStore } from '../store/auth';
 import { toast } from '../store/toast';
@@ -48,7 +57,8 @@ export default function MachineGroupsSettings(): JSX.Element {
     staleTime: 60_000,
   });
 
-  const fleet = useMemo(() => [...(machines || [])].sort(processCompare), [machines]);
+  const order = useMachineOrder();
+  const fleet = useMemo(() => [...(machines || [])].sort(flowCompare(order)), [machines, order]);
   const inAGroup = useMemo(
     () => new Set((groups || []).flatMap((g) => g.machineRefs.map(norm))),
     [groups],
@@ -62,7 +72,7 @@ export default function MachineGroupsSettings(): JSX.Element {
   // beside a Dashboard section headed "Machine groups" reads as a contradiction:
   // the nine cards there ARE groups, nobody just made them. So they are listed
   // here as cards too, and the counter says which of them are somebody's.
-  const families = useMemo(() => groupMachines(loose), [loose]);
+  const families = useMemo(() => groupMachines(loose, null, order), [loose, order]);
 
   // A saved group whose machines are all gone from the floor draws no card, so
   // it cannot be counted as one — the tally has to match what is on screen.
@@ -117,6 +127,8 @@ export default function MachineGroupsSettings(): JSX.Element {
           </>
         )}
       </div>
+
+      <CardOrder fleet={machines || []} groups={groups || []} ready={!!machines && groups !== null} />
 
       {groups === null && <div className="panel p-5 text-sm text-steel">Loading…</div>}
 
@@ -175,8 +187,15 @@ function GroupPanel({ g, fleet, canEdit, onManage }: {
   const save = useSaveMachineGroup();
   const remove = useDeleteMachineGroup();
   const mName = useMachineName();
+  const order = useMachineOrder();
   const [draft, setDraft] = useState<{ label: string; description: string } | null>(null);
   const [confirm, setConfirm] = useState(false);
+
+  // Chips in the order the card draws them, not the order they were ticked.
+  const refs = useMemo(() => {
+    const cmp = flowCompare(order);
+    return [...g.machineRefs].sort((a, b) => cmp({ code: a }, { code: b }));
+  }, [g.machineRefs, order]);
 
   const statusOf = useMemo(() => {
     const by = new Map<string, string>();
@@ -248,7 +267,7 @@ function GroupPanel({ g, fleet, canEdit, onManage }: {
 
       <div className="label mb-1.5">Machines ({g.machineRefs.length})</div>
       <div className="flex flex-wrap gap-1.5">
-        {g.machineRefs.map((r) => (
+        {refs.map((r) => (
           <span key={r} className="pill bg-base text-primary" title={r}>
             <span className="w-2 h-2 rounded-full shrink-0" style={{ background: statusStyle(statusOf.get(norm(r)) || '').color }} />
             {mName(r)}
@@ -299,6 +318,182 @@ function GroupPanel({ g, fleet, canEdit, onManage }: {
   );
 }
 
+// ── the order the cards sit in, and the machines on them ────────────────────
+// The second thing this page decides. Grouping says which card a machine is
+// on; this says where the card sits on the Dashboard and where the machine
+// sits on the card. One list for both kinds of card, because the floor does
+// not think of "a group somebody made" and "a card the codes made" as two
+// kinds of card.
+//
+// What is shown is asked of the SAME function the Dashboard asks
+// (groupMachines), with the draft order in place of the saved one — so what
+// the admin sees while arranging is exactly what the board will draw, and
+// "unsaved" means precisely that the two differ.
+function CardOrder({ fleet, groups, ready }: {
+  fleet: Machine[]; groups: MachineGroupRow[]; ready: boolean;
+}): JSX.Element {
+  const qc = useQueryClient();
+  const mName = useMachineName();
+  const can = useAuthStore((st) => st.can);
+  const { readOnly } = useAppConfig();
+  const canEdit = can('settings', 'update') && !readOnly;
+  const stored = useMachineOrder();
+  const [draft, setDraft] = useState<OrderPrefs | null>(null);
+  const [open, setOpen] = useState<Set<string>>(() => new Set());
+  const [saving, setSaving] = useState(false);
+
+  // The board as SAVED, and as the draft would draw it.
+  const savedBoard = useMemo(() => groupMachines(fleet, groups, stored), [fleet, groups, stored]);
+  const board = useMemo(() => (draft ? groupMachines(fleet, groups, draft) : savedBoard), [fleet, groups, draft, savedBoard]);
+
+  const sig = (b: typeof board): string => JSON.stringify(b.map((g) => [g.key, g.machines.map((m) => norm(refOf(m)))]));
+  const dirty = draft !== null && sig(board) !== sig(savedBoard);
+  const pinned = !!(stored && (stored.groups.length || stored.machines.length));
+
+  // Every move rebuilds the WHOLE list from what is on screen, then swaps two
+  // neighbours. So the first move pins everything where it already sits —
+  // moving one card never reshuffles the eight around it — and a save
+  // stores exactly the sequence on screen, stale keys and all dropped.
+  const asLists = (b: typeof board): OrderPrefs => ({
+    groups: b.map((g) => g.key),
+    machines: b.flatMap((g) => g.machines.map(refOf)),
+  });
+  const moveCard = (i: number, dir: -1 | 1): void => {
+    const j = i + dir;
+    if (j < 0 || j >= board.length) return;
+    const next = asLists(board);
+    [next.groups[i], next.groups[j]] = [next.groups[j], next.groups[i]];
+    setDraft(next);
+  };
+  const moveMachine = (gi: number, mi: number, dir: -1 | 1): void => {
+    const g = board[gi];
+    const j = mi + dir;
+    if (j < 0 || j >= g.machines.length) return;
+    const next = asLists(board);
+    const a = next.machines.indexOf(refOf(g.machines[mi]));
+    const b = next.machines.indexOf(refOf(g.machines[j]));
+    if (a < 0 || b < 0) return;
+    [next.machines[a], next.machines[b]] = [next.machines[b], next.machines[a]];
+    setDraft(next);
+  };
+  const toggle = (key: string): void => setOpen((cur) => {
+    const next = new Set(cur);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+
+  const push = async (next: OrderPrefs, done: string): Promise<void> => {
+    setSaving(true);
+    try {
+      await configApi.update({ machineOrder: next });
+      await qc.invalidateQueries({ queryKey: ['app-config'] });
+      setDraft(null);
+      toast.success(done);
+    } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not save the order'); }
+    finally { setSaving(false); }
+  };
+  const save = (): Promise<void> => push(asLists(board), 'Order saved — the Dashboard draws its cards this way now');
+  const reset = (): Promise<void> => push({ groups: [], machines: [] }, 'Back to the order the codes give');
+
+  const arrow = 'p-1 text-steel hover:text-accent disabled:opacity-30';
+
+  return (
+    <div className="panel p-5">
+      <div className="flex items-start gap-3 mb-4">
+        <span className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0">
+          <ListOrdered size={16} className="text-accent" />
+        </span>
+        <div className="flex-1 min-w-0">
+          <h2 className="font-semibold text-sm text-primary">Order</h2>
+          <p className="text-xs text-steel mt-0.5">
+            Where each card sits on the Dashboard, and where each machine sits on its card. Open a
+            card to arrange its machines. The same sequence orders the Machines page and every
+            machine list.
+          </p>
+        </div>
+      </div>
+
+      {!ready ? (
+        <p className="text-sm text-steel">Loading…</p>
+      ) : (
+        <div className="space-y-1.5">
+          {board.map((g, i) => {
+            const isOpen = open.has(g.key);
+            return (
+              <div key={g.key} className="rounded-lg border border-line">
+                <div className="flex items-center gap-1.5 px-2 py-1.5">
+                  <span className="data text-[11px] text-steel/70 w-5 text-right shrink-0">{i + 1}</span>
+                  <button onClick={() => toggle(g.key)} aria-expanded={isOpen}
+                    className="flex-1 min-w-0 flex items-center gap-2 text-left py-0.5 px-1 rounded hover:bg-base">
+                    <ChevronRight size={14} className={`text-steel shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
+                    <span className="text-sm font-medium text-primary truncate">{g.label}</span>
+                    {g.saved && <span className="pill bg-accent/10 text-accent shrink-0">yours</span>}
+                    <span className="pill bg-base text-steel shrink-0">{g.machines.length}</span>
+                  </button>
+                  {canEdit && (
+                    <>
+                      <button disabled={saving || i === 0} onClick={() => moveCard(i, -1)}
+                        className={arrow} aria-label={`Move ${g.label} up`}><ArrowUp size={14} /></button>
+                      <button disabled={saving || i === board.length - 1} onClick={() => moveCard(i, 1)}
+                        className={arrow} aria-label={`Move ${g.label} down`}><ArrowDown size={14} /></button>
+                    </>
+                  )}
+                </div>
+                {isOpen && (
+                  <div className="border-t border-line divide-y divide-line">
+                    {g.machines.map((m, mi) => {
+                      const ref = refOf(m);
+                      return (
+                        <div key={ref} className="flex items-center gap-1.5 pl-9 pr-2 py-1">
+                          <span className="data text-[11px] text-steel/70 w-5 text-right shrink-0">{mi + 1}</span>
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: statusStyle(String(m.status || '')).color }} />
+                          <span className="text-xs text-primary truncate flex-1 min-w-0" title={ref}>{mName(ref)}</span>
+                          {canEdit && (
+                            <>
+                              <button disabled={saving || mi === 0} onClick={() => moveMachine(i, mi, -1)}
+                                className={arrow} aria-label={`Move ${mName(ref)} up`}><ArrowUp size={13} /></button>
+                              <button disabled={saving || mi === g.machines.length - 1} onClick={() => moveMachine(i, mi, 1)}
+                                className={arrow} aria-label={`Move ${mName(ref)} down`}><ArrowDown size={13} /></button>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {!board.length && <p className="text-xs text-steel">No machines yet.</p>}
+        </div>
+      )}
+
+      {canEdit && ready && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button onClick={save} disabled={!dirty || saving}
+            className="inline-flex items-center gap-1.5 bg-accent text-white text-sm font-medium px-3.5 py-2 rounded-lg disabled:opacity-50">
+            <Check size={15} /> {saving ? 'Saving…' : 'Save order'}
+          </button>
+          {dirty && (
+            <button onClick={() => setDraft(null)} disabled={saving} className="text-xs text-steel hover:text-primary px-2">Discard</button>
+          )}
+          {pinned && !dirty && (
+            <button onClick={reset} disabled={saving}
+              className="ml-auto inline-flex items-center gap-1 text-xs text-steel hover:text-stopped disabled:opacity-50"
+              title="Forget the saved order — every card and machine goes back to the order the codes give">
+              <RotateCcw size={12} /> Back to code order
+            </button>
+          )}
+          <span className="basis-full text-[11px] text-steel">
+            {dirty ? 'Unsaved — the Dashboard keeps the saved order until you save.'
+              : pinned ? 'Saved. A machine added later lands at the end of its card until you place it.'
+                : 'Nothing pinned yet — this is the order the machine codes give. Move something and save to pin it.'}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
 // ── a card the codes made ───────────────────────────────────────
 function FamilyRow({ f, groups, canEdit }: {
   f: { key: string; label: string; machines: Machine[] };

@@ -18,7 +18,7 @@ import DiaTraceModal from '../components/machine/DiaTraceModal';
 import CorrectionModal from '../components/machine/CorrectionModal';
 import { AddMachineModal, ManualProductionModal, DeleteMachineModal } from '../components/machine/ManualMachine';
 import { isFurnaceRef, temperatureNow } from '../lib/temperature';
-import { processCompare } from '../lib/machineOrder';
+import { flowCompare } from '../lib/machineOrder';
 import { statusCounts, liveStatus, isStale, collectorNote, linkUnstable, liveRecent } from '../lib/machineStatus';
 import { computeHeadline, type Headline } from '../lib/headline';
 import { useDashboardLive } from '../hooks/useLive';
@@ -117,7 +117,7 @@ export default function Machines() {
   // uptime/idle/stopped/downtime tiles AND the produced-vs-target line — and it
   // is the same window the machine's own page uses, so a card and the page it
   // opens can never disagree.
-  const { shifts: cfgShifts, breaks: cfgBreaks, defaultWindow } = useAppConfig();
+  const { shifts: cfgShifts, breaks: cfgBreaks, defaultWindow, machineOrder } = useAppConfig();
   // A machine with no collector is REGISTERED here, not discovered — so the
   // button lives beside the list it adds to.
   const canAddMachine = useAuthStore((s) => s.can)('machines', 'admin');
@@ -195,8 +195,9 @@ export default function Machines() {
     return v.length ? v[0] : (typeof m.oee === 'number' ? m.oee : Number.POSITIVE_INFINITY);
   };
   const SORTS: Record<string, (a: Machine, b: Machine) => number> = {
-    // Production-flow order: cutting → SPG (numeric) → furnaces → the rest.
-    process: (a, b) => processCompare(a, b),
+    // The plant's sequence (Settings → Machine groups); production-flow
+    // order — cutting → SPG → furnaces → the rest — where nothing is pinned.
+    process: flowCompare(machineOrder),
     status: (a, b) => machineRank(a) - machineRank(b),
     name: (a, b) => String(a.code || a.machineId || a.name || '').localeCompare(String(b.code || b.machineId || b.name || '')),
     production: (a, b) => productionOf(b) - productionOf(a), // ↓ highest first

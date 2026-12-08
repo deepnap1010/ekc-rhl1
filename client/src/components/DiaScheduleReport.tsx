@@ -16,7 +16,8 @@ import { productionApi } from '../api/endpoints';
 import { Spinner } from './ui';
 import { fmtTime } from '../lib/format';
 import { fmtProcessing } from '../lib/targets';
-import { processCompare } from '../lib/machineOrder';
+import { flowCompare } from '../lib/machineOrder';
+import { useMachineOrder } from '../hooks/useMachineGroups';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import type { MachineAssignment, ScheduledDia } from '../types/api';
 
@@ -30,6 +31,7 @@ interface Row {
 export default function DiaScheduleReport({ machineId }: { machineId?: string }): JSX.Element {
   const mName = useMachineName();
   const mTitle = useMachineTitle();
+  const cmp = flowCompare(useMachineOrder());
 
   const { data: current, isLoading: curLoading } = useQuery({
     queryKey: ['assignments', 'current'],
@@ -62,7 +64,7 @@ export default function DiaScheduleReport({ machineId }: { machineId?: string })
     out.forEach((r) => r.next.sort((a, b) => +new Date(a.applyAt) - +new Date(b.applyAt)));
     return out
       .filter((r) => !machineId || r.ref.toUpperCase() === machineId.toUpperCase())
-      .sort((a, b) => processCompare({ code: a.ref }, { code: b.ref }));
+      .sort((a, b) => cmp({ code: a.ref }, { code: b.ref }));
   })();
 
   if (curLoading || schLoading) return <div className="p-10"><Spinner label="Loading dia assignments" /></div>;

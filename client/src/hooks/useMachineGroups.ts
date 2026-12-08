@@ -14,6 +14,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { machineApi } from '../api/endpoints';
 import { useAuthStore } from '../store/auth';
+import { useAppConfig } from './useAppConfig';
+import type { OrderPrefs } from '../lib/machineOrder';
 import type { MachineGroupRow } from '../types/api';
 
 /** The saved groups, or null while the server has not answered.
@@ -50,6 +52,15 @@ export function useSaveMachineGroup() {
       machineApi.saveGroup({ label, description, machineRefs }, id).then((r) => r.data),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['machine-groups'] }); },
   });
+}
+
+/** The admin's pinned sequence of cards and machines (Settings → Machine
+ *  groups), or null until /config answers — which groupMachines and
+ *  flowCompare read as "nothing pinned": the board exactly as it always was.
+ *  Read beside useMachineGroups by every screen that draws cards, so the
+ *  Dashboard, the pickers and the Machines page agree on ONE sequence. */
+export function useMachineOrder(): OrderPrefs | null {
+  return useAppConfig().machineOrder;
 }
 
 /** Delete a group. The machines go back to the families their codes spell;

@@ -1,6 +1,6 @@
 // Self-check for the grouping rules. Run: npx --prefix server tsx client/src/lib/machineOrder.check.ts
 // (no test runner in this project — plain asserts, one file, runnable anywhere)
-import { groupOf, groupMachines, canonicalFamily, familySpellings } from './machineOrder';
+import { groupOf, groupMachines, canonicalFamily, familySpellings, flowCompare, processCompare } from './machineOrder';
 import type { SavedGroup } from './machineOrder';
 
 const eq = (what: string, got: unknown, want: unknown): void => {
@@ -80,5 +80,60 @@ eq('null saved groups', groupMachines(mixed, null).length, 4);
 eq('absent machines make no card', groupMachines([{ code: 'SPG02' }], LATHES).length, 1);
 // A nameless group is ignored rather than drawn as a blank card.
 eq('a blank label is skipped', groupMachines(mixed, [{ label: '  ', machineRefs: ['CNC1'] }]).length, 4);
+
+// ── The admin's sequence ──────────────────────────────────────────────────
+// Nothing pinned is the board exactly as it always was.
+const plant = [
+  { code: 'SPG-06' }, { code: 'CUTTINGMACHINE07' }, { code: 'SPG02' },
+  { code: 'QUENCHINGFURNACE02' }, { code: 'CUTTINGMACHINE05' }, { code: 'CNC1' },
+];
+const asIs = groupMachines(plant).map((g) => g.key);
+eq('the code order, for reference', asIs, ['CUTTINGMACHINE', 'SPG', 'QUENCHINGFURNACE', 'CNC']);
+eq('nothing pinned draws as before', groupMachines(plant, null, null).map((g) => g.key), asIs);
+eq('an empty order too', groupMachines(plant, null, { groups: [], machines: [] }).map((g) => g.key), asIs);
+eq('and flowCompare with nothing pinned IS processCompare', flowCompare(null) === processCompare, true);
+
+// Cards go where they are pinned; a card not pinned follows, in code order.
+eq('cards in the pinned order',
+  groupMachines(plant, null, { groups: ['QUENCHINGFURNACE', 'SPG'], machines: [] }).map((g) => g.key),
+  ['QUENCHINGFURNACE', 'SPG', 'CUTTINGMACHINE', 'CNC']);
+
+// Machines on a card go where they are pinned; one not pinned follows, in code order.
+const spgFirst = groupMachines(plant, null, { groups: [], machines: ['SPG06'] });
+eq('a pinned machine leads its card', spgFirst.find((g) => g.key === 'SPG')?.machines.map((m) => m.code), ['SPG-06', 'SPG02']);
+eq('pinning a machine does NOT move its card', spgFirst.map((g) => g.key), asIs);
+eq('nor touches the other cards', spgFirst.find((g) => g.key === 'CUTTINGMACHINE')?.machines.map((m) => m.code), ['CUTTINGMACHINE05', 'CUTTINGMACHINE07']);
+
+// The ref is matched however it is punctuated — a sequence saved as "spg-06" holds SPG06.
+eq('punctuation does not lose the place',
+  groupMachines(plant, null, { groups: [], machines: ['spg_02', 'spg-06'] }).find((g) => g.key === 'SPG')?.machines.map((m) => m.code),
+  ['SPG02', 'SPG-06']);
+
+// A saved group is pinned by its stable key, so a rename does not lose its place.
+eq('a saved group is pinned by key',
+  groupMachines(mixed, LATHES, { groups: ['SPG', 'g:g1'], machines: [] }).map((g) => g.key), ['SPG', 'g:g1']);
+
+// A key the board does not draw costs nothing — a deleted group, a retired machine.
+eq('a stale key is ignored',
+  groupMachines(plant, null, { groups: ['g:gone', 'CNC'], machines: ['ROBOARM07'] }).map((g) => g.key),
+  ['CNC', 'CUTTINGMACHINE', 'SPG', 'QUENCHINGFURNACE']);
+
+// What the Settings page saves is the full sequence on screen; it must draw
+// back exactly as written, or the admin's second move undoes their first.
+const full = {
+  groups: ['CNC', 'QUENCHINGFURNACE', 'SPG', 'CUTTINGMACHINE'],
+  machines: ['CNC1', 'QUENCHINGFURNACE02', 'SPG02', 'SPG-06', 'CUTTINGMACHINE07', 'CUTTINGMACHINE05'],
+};
+const drawn = groupMachines(plant, null, full);
+eq('a full order draws exactly as written', drawn.map((g) => g.key), full.groups);
+eq('machines too', drawn.flatMap((g) => g.machines.map((m) => m.code)), full.machines);
+
+// The flat list serves the Machines page grid as well: same comparator.
+eq('the grid follows the same sequence',
+  [...plant].sort(flowCompare(full)).map((m) => m.code),
+  ['CNC1', 'QUENCHINGFURNACE02', 'SPG02', 'SPG-06', 'CUTTINGMACHINE07', 'CUTTINGMACHINE05']);
+eq('a machine the list does not mention sorts after the ones it does',
+  [...plant, { code: 'ROBOARM07' }].sort(flowCompare({ groups: [], machines: ['ROBOARM07', 'CNC1'] })).map((m) => m.code).slice(0, 3),
+  ['ROBOARM07', 'CNC1', 'CUTTINGMACHINE05']);
 
 console.log('machineOrder: all checks passed');

@@ -471,6 +471,15 @@ export interface ShortIdleConfig {
   families: string[];  // code stems, e.g. CUTTINGMACHINE
 }
 
+/** The order the Dashboard's cards sit in, and the machines on them — the
+ *  admin's sequence (Settings → Machine groups). Both lists are flat; a key
+ *  or ref not listed sorts after the listed ones in production-flow order, so
+ *  an empty order is the board exactly as it always was. */
+export interface MachineOrderConfig {
+  groups: string[];    // card keys: `g:<id>` for a saved group, the family stem otherwise
+  machines: string[];  // machine refs, first to last, across the whole plant
+}
+
 export interface AppConfigShape {
   shifts: { name: string; start: string; end: string }[];
   breaks?: BreakWindow[];   // planned daily pauses — targets exclude them
@@ -480,6 +489,7 @@ export interface AppConfigShape {
   prodClass?: ProdClassConfig;   // production classification popup rules
   downtimeAsk?: DowntimeAskConfig;   // downtime-reason popup rules
   shortIdle?: ShortIdleConfig;       // short pauses that count as running
+  machineOrder?: MachineOrderConfig; // the admin's sequence of cards and machines
   notifyFlow?: NotifyFlowConfig;     // who is told what, and how, by role
   departments?: DepartmentRow[];     // the groups roles sit in, in the admin's order
   defaultWindow?: 'shift' | 'day';   // what every screen opens on: the running shift or the full day

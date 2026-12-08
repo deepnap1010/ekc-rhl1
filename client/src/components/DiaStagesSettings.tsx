@@ -28,7 +28,7 @@ import { toast } from '../store/toast';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import { fmtTime } from '../lib/format';
 import { groupMachines } from '../lib/machineOrder';
-import { useMachineGroups } from '../hooks/useMachineGroups';
+import { useMachineGroups, useMachineOrder } from '../hooks/useMachineGroups';
 import { stageForMachine, cycleSecFor } from '../lib/diaStage';
 import type { DiaConfig, StageTemplate, Machine } from '../types/api';
 
@@ -506,7 +506,8 @@ function AssignPanel({ machines, dias, asgBy, canEdit, onSaved }: {
   // process a machine performs is a fact about the machine, not about which
   // card an admin filed it under.
   const savedGroups = useMachineGroups();
-  const groups = useMemo(() => groupMachines(machines, savedGroups), [machines, savedGroups]);
+  const order = useMachineOrder();
+  const groups = useMemo(() => groupMachines(machines, savedGroups, order), [machines, savedGroups, order]);
   const active = dias.filter((d) => d.active);
 
   const doAssign = async (code: string, diaName: string, stage?: string) => {

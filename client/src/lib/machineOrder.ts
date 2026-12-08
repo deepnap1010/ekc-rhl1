@@ -129,9 +129,42 @@ function savedIndex(saved: SavedGroup[] | null | undefined): Map<string, Machine
   return by;
 }
 
-/** Bucket machines into groups, each already in production-flow order.
- *  Groups themselves follow the order of their first (flow-ordered) machine —
- *  saved groups included, so one rule places every card on the board.
+// ── the admin's sequence ─────────────────────────────────────────────────────────
+// Everything above is the order the CODES imply. An admin can pin a different
+// one (Settings → Machine groups; stored in app_config.machineOrder): the
+// cards first to last, and the machines first to last — one flat list each.
+// A key or ref the lists do not mention sorts AFTER the ones they do, in the
+// code order. So nothing pinned is exactly the board as it always was, and a
+// machine installed tomorrow lands at the end of its card, not nowhere.
+export interface OrderPrefs { groups: string[]; machines: string[] }
+
+/** Where in a pinned list a thing sits; absent when it is not pinned. */
+function ranks(list: string[] | undefined, key: (s: string) => string): Map<string, number> {
+  const by = new Map<string, number>();
+  (list || []).forEach((s, i) => { const k = key(s); if (k && !by.has(k)) by.set(k, i); });
+  return by;
+}
+const UNPINNED = Number.POSITIVE_INFINITY;
+
+/** Compare two machines the way the plant wants them listed: the pinned
+ *  sequence first, production-flow order for everything not pinned. Build it
+ *  once per order object and hand it to sort(). With nothing pinned it IS
+ *  processCompare, so the fallback cannot drift from the rule it falls back to. */
+export function flowCompare(order?: OrderPrefs | null): (a: Orderable, b: Orderable) => number {
+  const by = ranks(order?.machines, normKey);
+  if (!by.size) return processCompare;
+  return (a, b) => {
+    const ra = by.get(normKey(refOf(a))) ?? UNPINNED;
+    const rb = by.get(normKey(refOf(b))) ?? UNPINNED;
+    if (ra !== rb) return ra < rb ? -1 : 1;   // a pinned machine sorts before an unpinned one
+    return processCompare(a, b);
+  };
+}
+
+/** Bucket machines into groups, each in the plant's sequence (flowCompare).
+ *  Cards follow the pinned order; a card not pinned follows the order of its
+ *  first machine, after the pinned ones — saved groups included, so one
+ *  rule places every card on the board.
  *
  *  `saved: true` marks a group an admin MADE, as against one a code spelled.
  *  The boards do not care — a card is a card — but the group editor does: it
@@ -141,9 +174,14 @@ function savedIndex(saved: SavedGroup[] | null | undefined): Map<string, Machine
 export function groupMachines<T extends Orderable>(
   rows: T[],
   saved?: SavedGroup[] | null,
+  order?: OrderPrefs | null,
 ): { key: string; label: string; machines: T[]; saved?: boolean }[] {
   const bySaved = savedIndex(saved);
   const by = new Map<string, { key: string; label: string; machines: T[]; saved?: boolean }>();
+  // Cards take their place from their first machine in CODE order, whatever
+  // the machines are pinned to: pinning SPG06 to the top of its card must not
+  // drag the SPG card to the top of the board. Each card is then re-sorted
+  // into the pinned machine sequence below.
   for (const m of [...rows].sort(processCompare)) {
     const own = bySaved.get(normKey(refOf(m)));
     const g = own ?? groupOf(m);
@@ -151,5 +189,15 @@ export function groupMachines<T extends Orderable>(
     hit.machines.push(m);
     by.set(g.key, hit);
   }
-  return [...by.values()];
+  const cards = [...by.values()];
+  const cmp = flowCompare(order);
+  if (cmp !== processCompare) for (const c of cards) c.machines.sort(cmp);
+  const rank = ranks(order?.groups, (s) => s);
+  if (!rank.size) return cards;
+  // Pinned cards first, in their pinned order; the rest keep the place their
+  // first machine gave them. Stable: a tie falls back to the original index.
+  return cards
+    .map((card, i) => ({ card, i, r: rank.get(card.key) ?? UNPINNED }))
+    .sort((a, b) => (a.r === b.r ? a.i - b.i : a.r < b.r ? -1 : 1))
+    .map((e) => e.card);
 }

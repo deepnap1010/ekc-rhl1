@@ -29,8 +29,8 @@ import { machineApi, productionApi } from '../api/endpoints';
 import { useAppConfig } from '../hooks/useAppConfig';
 import { useAuthStore } from '../store/auth';
 import { windowNetMs, targetUnits, fmtTarget, fmtProcessing, hourlyRate, secToMinPerPc } from '../lib/targets';
-import { processCompare, groupMachines } from '../lib/machineOrder';
-import { useMachineGroups } from '../hooks/useMachineGroups';
+import { flowCompare, groupMachines } from '../lib/machineOrder';
+import { useMachineGroups, useMachineOrder } from '../hooks/useMachineGroups';
 import { isFurnaceRef } from '../lib/temperature';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import { resolveRange, shiftDayOn, windowIsLive, type DatePreset } from '../store/filters';
@@ -152,6 +152,9 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
   // groupMachines reads as "none" — so the board renders its derived families
   // first and settles onto the saved ones, rather than flashing empty.
   const savedGroups = useMachineGroups();
+  // …and the order they asked for the cards and machines to sit in. Same
+  // null-until-answered contract: the board draws in flow order, then settles.
+  const order = useMachineOrder();
   const canEditGroups = can('machines', 'admin');
 
   // ── Window filter: page window (default) · per hour · per shift · today · yesterday
@@ -250,7 +253,7 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     const out: TargetRow[] = [];
     const live = !!effFrom && !!effTo && windowIsLive(new Date(effFrom), new Date(effTo));
     const now = Date.now();
-    for (const row of [...boardRows].sort(processCompare)) {
+    for (const row of [...boardRows].sort(flowCompare(order))) {
       if (row.production == null) continue;                       // no counter, nothing to compare
       // Dia FIRST: the dia is the product, so a machine has no rate or target
       // until it's set up with one. Assigning a dia is what activates it here.
@@ -267,7 +270,7 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
       });
     }
     return out;
-  }, [boardRows, asgBy, netMs, effFrom, effTo]);
+  }, [boardRows, asgBy, netMs, effFrom, effTo, order]);
 
 
   // Furnaces: no counter — heat IS their output, so the board still owes them a
@@ -281,8 +284,8 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     [boardRows],
   );
   const heatGroups = useMemo(
-    () => groupMachines(heatRows, savedGroups).map((g) => ({ key: `heat:${g.key}`, label: g.label, rows: g.machines })),
-    [heatRows, savedGroups],
+    () => groupMachines(heatRows, savedGroups, order).map((g) => ({ key: `heat:${g.key}`, label: g.label, rows: g.machines })),
+    [heatRows, savedGroups, order],
   );
 
   // Whatever is left. A plant has twenty machines and a board that showed
@@ -308,14 +311,14 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
   const groups = useMemo<GroupTargets[]>(() => {
     const byRow = new Map(targets.map((t) => [t.row, t]));
     const byUn = new Map(unmeasured.map((u) => [u.row, u]));
-    return groupMachines([...targets.map((t) => t.row), ...unmeasured.map((u) => u.row)], savedGroups)
+    return groupMachines([...targets.map((t) => t.row), ...unmeasured.map((u) => u.row)], savedGroups, order)
       .map((g) => ({
         key: g.key,
         label: g.label,
         targets: g.machines.map((m) => byRow.get(m)).filter(Boolean) as TargetRow[],
         unmeasured: g.machines.map((m) => byUn.get(m)).filter(Boolean) as UnmeasuredRow[],
       }));
-  }, [targets, unmeasured, savedGroups]);
+  }, [targets, unmeasured, savedGroups, order]);
 
   // Nothing should reach this any more — every machine now lands on a group
   // card, a heat card, or its family's unmeasured list. It stays as the tripwire

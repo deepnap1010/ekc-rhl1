@@ -11,6 +11,7 @@ import { normalizeProdClass, invalidateProdClassCache, invalidateProductionReads
 import { normalizeDowntimeAsk, invalidateDowntimeAskCache, DEFAULT_DOWNTIME_ASK, type DowntimeAskConfig } from '../utils/downtimeAsk.js';
 import { normalizeNotifyFlow, invalidateNotifyFlowCache, DEFAULT_NOTIFY_FLOW, NOTIFY_EVENTS, type NotifyFlowConfig } from '../utils/notifyFlow.js';
 import { normalizeShortIdle, invalidateShortIdleCache, DEFAULT_SHORT_IDLE, type ShortIdleConfig } from '../utils/shortIdle.js';
+import { normalizeMachineOrder, DEFAULT_MACHINE_ORDER, type MachineOrderConfig } from '../utils/machineOrder.js';
 import { loadDepartments } from '../utils/departments.js';
 
 // A stored prodClass that fails today's rules (or was never saved) reads as
@@ -26,6 +27,10 @@ const downtimeAskOf = (raw: unknown): DowntimeAskConfig => {
 const shortIdleOf = (raw: unknown): ShortIdleConfig => {
   const norm = normalizeShortIdle(raw);
   return typeof norm === 'string' ? DEFAULT_SHORT_IDLE : norm;
+};
+const machineOrderOf = (raw: unknown): MachineOrderConfig => {
+  const norm = normalizeMachineOrder(raw);
+  return typeof norm === 'string' ? DEFAULT_MACHINE_ORDER : norm;
 };
 // The workflow travels with its event registry: the matrix the admin edits
 // lists the events the CODE knows, so a client can never save a rule for an
@@ -89,6 +94,7 @@ export const getConfig = asyncHandler(async (_req, res) => {
     prodClass: prodClassOf(doc?.prodClass),
     downtimeAsk: downtimeAskOf(doc?.downtimeAsk),
     shortIdle: shortIdleOf(doc?.shortIdle),
+    machineOrder: machineOrderOf(doc?.machineOrder),
     notifyFlow: notifyFlowOf(doc?.notifyFlow),
     // The groups roles sit in — edited on the Roles page (PUT /rbac/departments),
     // read here so every screen that groups roles sees one list.
@@ -105,7 +111,7 @@ export const updateConfig = asyncHandler(async (req, res) => {
   const body = req.body as {
     shifts?: IShift[]; products?: string[]; processStages?: string[];
     stageTemplates?: IStageTemplate[]; prodClass?: unknown; downtimeAsk?: unknown; notifyFlow?: unknown;
-    shortIdle?: unknown; defaultWindow?: unknown;
+    shortIdle?: unknown; defaultWindow?: unknown; machineOrder?: unknown;
   };
   const set: Record<string, unknown> = {};
   let askBefore: DowntimeAskConfig | null = null;
@@ -121,6 +127,13 @@ export const updateConfig = asyncHandler(async (req, res) => {
     if (typeof norm === 'string') return fail(res, 400, norm);
     idleBefore = shortIdleOf((await AppConfig.findOne({ key: 'global' }).select({ shortIdle: 1 }).lean())?.shortIdle);
     set.shortIdle = norm;
+  }
+  let orderBefore: MachineOrderConfig | null = null;
+  if (body.machineOrder !== undefined) {
+    const norm = normalizeMachineOrder(body.machineOrder);
+    if (typeof norm === 'string') return fail(res, 400, norm);
+    orderBefore = machineOrderOf((await AppConfig.findOne({ key: 'global' }).select({ machineOrder: 1 }).lean())?.machineOrder);
+    set.machineOrder = norm;
   }
   let flowBefore: NotifyFlowConfig | null = null;
   if (body.notifyFlow !== undefined) {
@@ -235,6 +248,16 @@ export const updateConfig = asyncHandler(async (req, res) => {
       before: idleBefore, after: set.shortIdle,
     }).catch(() => {});
   }
+  // Presentation only, but audited all the same: "who moved SPG above
+  // cutting, and when" is a question somebody will ask.
+  if (set.machineOrder !== undefined) {
+    const u = req.user as { _id?: unknown; name?: string } | undefined;
+    AuditLog.create({
+      at: new Date(), user: { id: String(u?._id || ''), name: u?.name || '' },
+      action: 'settings.machineorder', entity: { type: 'config', label: 'Dashboard card and machine order' },
+      before: orderBefore, after: set.machineOrder,
+    }).catch(() => {});
+  }
   if (set.notifyFlow !== undefined) {
     invalidateNotifyFlowCache();
     const u = req.user as { _id?: unknown; name?: string } | undefined;
@@ -251,6 +274,7 @@ export const updateConfig = asyncHandler(async (req, res) => {
     prodClass: prodClassOf(doc.prodClass),
     downtimeAsk: downtimeAskOf(doc.downtimeAsk),
     shortIdle: shortIdleOf(doc.shortIdle),
+    machineOrder: machineOrderOf(doc.machineOrder),
     notifyFlow: notifyFlowOf(doc.notifyFlow),
     departments: await loadDepartments(),
     defaultWindow: doc.defaultWindow === 'day' ? 'day' : 'shift',

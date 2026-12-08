@@ -40,6 +40,11 @@ export interface IAppConfig {
   // Employees form, the org chart and the notification matrix. Shape owned +
   // validated by utils/departments.ts; absent = the four EKC built-ins.
   departments?: Record<string, unknown>[];
+  // The order the Dashboard's cards sit in, and the machines on them. Shape
+  // owned + validated by utils/machineOrder.ts; absent = production-flow
+  // order, as the boards have always drawn. Presentation only: no engine,
+  // figure or report reads it.
+  machineOrder?: Record<string, unknown>;
   // What "now" means on every screen by default: the running SHIFT or the full
   // production DAY. Governs which window the dashboards open on and which
   // count the classification popup speaks in ("piece 52 of this shift").
@@ -68,6 +73,7 @@ const appConfigSchema = new mongoose.Schema<IAppConfig>(
     notifyFlow:    { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     shortIdle:     { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     departments:   { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
+    machineOrder:  { type: mongoose.Schema.Types.Mixed },   // validated at the boundary
     defaultWindow: { type: String, enum: ['shift', 'day'] },
     updatedBy:     { type: String },
   },

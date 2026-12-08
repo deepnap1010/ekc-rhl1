@@ -6,7 +6,7 @@ import { useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { configApi } from '../api/endpoints';
 import { useSettings, patchSettings, type ShiftTiming } from '../lib/settings';
-import type { ProdClassConfig, DowntimeAskConfig, NotifyFlowConfig, DepartmentRow, ShortIdleConfig } from '../types/api';
+import type { ProdClassConfig, DowntimeAskConfig, NotifyFlowConfig, DepartmentRow, ShortIdleConfig, MachineOrderConfig } from '../types/api';
 
 export interface AppConfigLists {
   shifts: ShiftTiming[];
@@ -20,6 +20,8 @@ export interface AppConfigLists {
   downtimeAsk: DowntimeAskConfig | null;
   /** Which sections treat a short pause as running — null until the server answers. */
   shortIdle: ShortIdleConfig | null;
+  /** The admin's sequence of Dashboard cards and machines — null until the server answers. */
+  machineOrder: MachineOrderConfig | null;
   /** Who is told what, and how, by role — null until the server answers. */
   notifyFlow: NotifyFlowConfig | null;
   /** The plant's departments, in the admin's order — null until the server answers. */
@@ -66,6 +68,7 @@ export function useAppConfig(): AppConfigLists {
     prodClass: data?.prodClass || null,
     downtimeAsk: data?.downtimeAsk || null,
     shortIdle: data?.shortIdle || null,
+    machineOrder: data?.machineOrder || null,
     notifyFlow: data?.notifyFlow || null,
     departments: data?.departments?.length ? data.departments : null,
     defaultWindow: data ? (data.defaultWindow === 'day' ? 'day' : 'shift') : null,
