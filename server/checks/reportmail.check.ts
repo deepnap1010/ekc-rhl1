@@ -10,13 +10,16 @@
 // limits, and every failure in words an admin can act on); the runner (one
 // email per due moment, a missed stretch sent once, a failed send retried for
 // the SAME period, nothing on the review copy, nothing twice); the screens'
-// endpoints; and that Export Excel still downloads exactly as before.
+// endpoints; that Export Excel still downloads exactly as before; and that
+// the workbook — the download and the email's summary alike — files a machine
+// under the group an admin saved for it, not only under what its code spells.
 import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { inflateRawSync } from 'node:zlib';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 
@@ -296,6 +299,26 @@ for (let t = +shiftWin.from - 10 * MIN; t <= Math.min(+shiftWin.to + 5 * MIN, no
 await Telemetry.collection.insertMany(docs);
 await Machine.create({ code: 'SPG05', name: 'SPG05', status: 'running', currentParameters: docs[docs.length - 1].data, lastReadingAt: docs[docs.length - 1].timestamp, lastSeenAt: new Date() });
 
+// A CNC line whose codes do not agree about what it is, for section 8: CNC01
+// and CNC06 spell CNC, CNCLATHE04 an alias of it, and LATHE05 — the plant's
+// CNC-05 — a family of its own. Two of them worked the shift, so the section
+// totals hold pieces that have to move with the machine. Stored before the
+// first workbook is built: the activity scan is cached per window.
+const worked = (machineId: string, everyMin: number): { machineId: string; timestamp: Date; receivedAt: Date; status: string; data: { production_count: number; status: string } }[] => {
+  const out = [];
+  for (let t = +shiftWin.from - 10 * MIN; t <= Math.min(+shiftWin.to + 5 * MIN, now); t += MIN) {
+    const n = Math.max(0, Math.min(Math.floor((t - +shiftWin.from) / (everyMin * MIN)), Math.floor((+shiftWin.to - +shiftWin.from) / (everyMin * MIN))));
+    out.push({ machineId, timestamp: new Date(t), receivedAt: new Date(t), status: 'running', data: { production_count: 500 + n, status: 'running' } });
+  }
+  return out;
+};
+for (const [code, everyMin] of [['CNC01', 10], ['CNCLATHE04', 0], ['LATHE05', 15], ['CNC06', 0], ['NECKDRILLING1', 0]] as const) {
+  const d = everyMin ? worked(code, everyMin) : [];
+  if (d.length) await Telemetry.collection.insertMany(d);
+  await Machine.create({ code, name: code, status: d.length ? 'running' : 'idle',
+    ...(d.length ? { currentParameters: d[d.length - 1].data, lastReadingAt: d[d.length - 1].timestamp, lastSeenAt: new Date() } : {}) });
+}
+
 const s1 = await ReportSchedule.create({ name: 'Shift report', to: ['head@ekc.test'], cc: ['qa@ekc.test'], frequency: 'shift', delayMin: 10, nextRunAt: new Date(due) });
 await svc.runDueReportMails();
 const got1 = relay.got[0];
@@ -426,6 +449,92 @@ const download = await new Promise<{ headers: Record<string, string>; body: Buff
 });
 check(/filename="EKC_SmartFactory_SPG05_/.test(download.headers['content-disposition'] || '') && download.body.subarray(0, 2).toString() === 'PK',
   'Export Excel downloads as before — and a machine with no dia assigned no longer fails it (BY DIA sheet)');
+
+// ── 8 · the workbook files a machine where the admin put it ──────────────────
+// The Dashboard's cards have followed the saved groups since they existed; the
+// workbook went on reading codes, so CNC-05 (LATHE05) sat on the CNC card and
+// under a "Lathe" section of its own in the file downloaded from that screen.
+const { buildWorkbook } = await import('../src/controllers/export.controller.js');
+const groupsCtl = await import('../src/controllers/machine.controller.js');
+/** One part of the .xlsx — a zip of deflated XML. */
+const part = (book: Buffer, name: string): string => {
+  let off = 0;
+  while (off < book.length && book.readUInt32LE(off) === 0x04034b50) {
+    const nameLen = book.readUInt16LE(off + 26), extraLen = book.readUInt16LE(off + 28), packed = book.readUInt32LE(off + 18);
+    const data = book.subarray(off + 30 + nameLen + extraLen, off + 30 + nameLen + extraLen + packed);
+    if (book.toString('utf8', off + 30, off + 30 + nameLen) === name) return inflateRawSync(data).toString('utf8');
+    off += 30 + nameLen + extraLen + packed;
+  }
+  throw new Error(`${name} not found`);
+};
+/** A sheet's rows, each as column letter → the cell's text (or cached value). */
+const sheetRows = (book: Buffer, sheet: string): Record<string, string>[] => {
+  const names = [...part(book, 'xl/workbook.xml').matchAll(/<sheet name="([^"]+)"/g)].map((m) => m[1]);
+  const xml = part(book, `xl/worksheets/sheet${names.indexOf(sheet) + 1}.xml`);
+  const text = (c: string): string => ((/<t[^>]*>(.*?)<\/t>/s.exec(c) || /<v>(.*?)<\/v>/s.exec(c) || [])[1] || '').replace(/&amp;/g, '&');
+  return [...xml.matchAll(/<row [^>]*>(.*?)<\/row>/gs)].map((r) =>
+    Object.fromEntries([...r[1].matchAll(/<c r="([A-Z]+)\d+"[^>]*?(?:\/>|>(.*?)<\/c>)/gs)].map((c) => [c[1], text(c[2] || '')])));
+};
+/** How one workbook files its machines, read back off the file itself. */
+const filing = async (machines?: string[]): Promise<{ machines: string; matrix: string; daily: string; sections: Record<string, { machines: number; production: number | null }>; production: number }> => {
+  const { book, digest } = await buildWorkbook({ from: shiftWin.from, to: shiftWin.to, machines, user: { isSuperAdmin: true, name: 'Admin' } });
+  const matrix = sheetRows(book, 'PRODUCTION ANALYSIS').map((r) => r.A || '');
+  return {
+    // Machines sheet: B is the code, C the section, one row per machine in the workbook's order.
+    machines: sheetRows(book, 'Machines').filter((r) => r.B && r.B !== 'Code').map((r) => `${r.B}=${r.C}`).join(' | '),
+    // The month grid: a row per counting machine, a TOTAL per section, a grand TOTAL.
+    matrix: matrix.slice(matrix.lastIndexOf('M/C SECTION') + 1).join(' | '),
+    // The daily log: B is the machine, C its section, a row per day.
+    daily: [...new Set(sheetRows(book, 'DAILY LOG').filter((r) => r.B && r.B !== 'M/C SECTION' && r.C).map((r) => `${r.B}=${r.C}`))].join(' | '),
+    sections: Object.fromEntries(digest.sections.map((s) => [s.name, { machines: s.machines, production: s.production }])),
+    production: digest.production,
+  };
+};
+const CNC = 'CNC MACHINING', SPGS = 'SPINNING (SPG)';
+const before = await filing();
+check(before.machines === `SPG05=${SPGS} | CNC01=${CNC} | CNCLATHE04=${CNC} | CNC06=${CNC} | LATHE05=Lathe | NECKDRILLING1=Neckdrilling`,
+  `no group saved: every machine under the family its code spells, as before (${before.machines})`);
+const cncAlone = before.sections[CNC]?.production || 0, lathe = before.sections.Lathe?.production || 0;
+check(cncAlone > 0 && lathe > 0 && before.sections[CNC]?.machines === 3 && before.sections.Lathe?.machines === 1, `…and LATHE05's ${lathe} pieces are a "Lathe" section, apart from the CNC line's ${cncAlone}`);
+
+// The admin ticks it into the CNC card — typed any way a person types a ref.
+const cncRefs = ['CNC01', 'cnclathe04', 'lathe-05', 'CNC06'];
+const card = await call(groupsCtl.saveMachineGroup, { body: { label: 'CNC', machineRefs: cncRefs } });
+check(card.machineRefs.join() === 'CNC01,CNCLATHE04,LATHE05,CNC06', 'the group holds each machine in the spelling it posts under');
+let after = await filing();
+const withTheLine = `SPG05=${SPGS} | CNC01=${CNC} | CNCLATHE04=${CNC} | LATHE05=${CNC} | CNC06=${CNC} | NECKDRILLING1=Neckdrilling`;
+check(after.machines === withTheLine, `in the CNC group: LATHE05 is filed under ${CNC}, between 04 and 06 (${after.machines})`);
+check(after.matrix === `SPG05 | ${SPGS} — TOTAL | CNC01 | LATHE05 | ${CNC} — TOTAL | TOTAL` && before.matrix === `SPG05 | ${SPGS} — TOTAL | CNC01 | ${CNC} — TOTAL | LATHE05 | Lathe — TOTAL | TOTAL`,
+  `the month grid totals it with the CNC line — no "Lathe" section left (${after.matrix})`);
+check(after.daily.includes(`LATHE05=${CNC}`) && !after.daily.includes('=Lathe') && before.daily.includes('LATHE05=Lathe'), 'the daily log says so on every day');
+check(after.sections[CNC]?.machines === 4 && after.sections[CNC]?.production === cncAlone + lathe && !('Lathe' in after.sections) && after.production === before.production,
+  `the email's summary too: ${CNC} is 4 machines and ${cncAlone} + ${lathe} pieces; the plant's total does not move`);
+const alone = await filing(['LATHE05']);
+check(alone.machines === `LATHE05=${CNC}`, 'a one-machine workbook files it the same way');
+
+// A card the plant's book has no name for keeps the admin's — where its machines sit in the process.
+await call(groupsCtl.saveMachineGroup, { params: { id: String(card._id) }, body: { label: 'Machining cell', machineRefs: cncRefs } });
+after = await filing();
+check(after.machines === 'SPG05=SPINNING (SPG) | CNC01=Machining cell | CNCLATHE04=Machining cell | LATHE05=Machining cell | CNC06=Machining cell | NECKDRILLING1=Neckdrilling'
+  && after.sections['Machining cell']?.production === cncAlone + lathe, `a group named anything else is a section under that name (${after.machines})`);
+// …and one named the way the book names the section IS that section.
+await call(groupsCtl.saveMachineGroup, { params: { id: String(card._id) }, body: { label: 'cnc machining', machineRefs: ['LATHE05'] } });
+after = await filing();
+check(after.machines === withTheLine, `a group that spells a plant section joins it — with the machines whose codes spell it (${after.machines})`);
+// Two cards are two sections, even when both names spell the same one.
+await call(groupsCtl.saveMachineGroup, { params: { id: String(card._id) }, body: { label: 'CNC', machineRefs: ['CNC01', 'CNC06'] } });
+const second = await call(groupsCtl.saveMachineGroup, { body: { label: 'CNC Lathe', machineRefs: ['CNCLATHE04', 'LATHE05'] } });
+after = await filing();
+check(after.machines === `SPG05=${SPGS} | CNCLATHE04=CNC Lathe | LATHE05=CNC Lathe | CNC01=${CNC} | CNC06=${CNC} | NECKDRILLING1=Neckdrilling`,
+  `a "CNC" group and a "CNC Lathe" group are not run together (${after.machines})`);
+// A card that spans steps of the process lists them in that order, not by number.
+await call(groupsCtl.saveMachineGroup, { params: { id: String(second._id) }, body: { label: 'Cell 1', machineRefs: ['CNC01', 'SPG05'] } });
+after = await filing();
+check(after.machines === `SPG05=Cell 1 | CNC01=Cell 1 | CNCLATHE04=${CNC} | CNC06=${CNC} | LATHE05=Lathe | NECKDRILLING1=Neckdrilling`,
+  `a group across the process: SPG before CNC, and it sits where its first machine does (${after.machines})`);
+for (const g of [card, second]) await call(groupsCtl.deleteMachineGroup, { params: { id: String(g._id) } });
+after = await filing();
+check(after.machines === before.machines && after.matrix === before.matrix, 'the groups deleted: back under what the codes spell');
 
 await mongoose.disconnect();
 await mem.stop();

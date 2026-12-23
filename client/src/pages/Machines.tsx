@@ -850,10 +850,13 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
       )}
       </div>
 
-      {/* Footer — the card is a summary; deep views live behind these links */}
-      <div className="mt-2.5 pt-2.5 border-t border-line flex items-center justify-between gap-2 text-[10px]">
+      {/* Footer — the card is a summary; deep views live behind these links.
+          The links wrap inside the card: a removable machine has one more than
+          a three-across card has room for, and the row used to run out through
+          the card's edge instead. The time gives way first, as it always has. */}
+      <div className="mt-2.5 pt-2.5 border-t border-line flex items-center justify-between text-[10px]">
         <span className="text-steel/70 truncate">{fmtTime(lastSeen)}</span>
-        <span className="flex items-center gap-3 shrink-0">
+        <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5 shrink-0 max-w-full pl-2">
           <span
             role="link" tabIndex={0}
             onClick={(e) => { e.preventDefault(); e.stopPropagation(); nav(`/machines/${id}?tab=history`); }}

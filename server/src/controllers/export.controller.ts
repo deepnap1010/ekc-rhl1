@@ -24,6 +24,7 @@
 // machine was heard). The activity engine supplies runtime/idle/stopped
 // time on the analyst sheets; the sheets say which is which.
 import { Machine } from '../models/Machine.js';
+import { MachineGroup } from '../models/MachineGroup.js';
 import { MachineLabel } from '../models/MachineLabel.js';
 import { MachineAssignment } from '../models/MachineAssignment.js';
 import { DowntimeEvent } from '../models/DowntimeEvent.js';
@@ -32,7 +33,7 @@ import { MachineCorrection } from '../models/MachineCorrection.js';
 import { timeSplitWithin, type Correction } from '../utils/corrections.js';
 import { fail, asyncHandler } from '../utils/http.js';
 import { machineScope } from '../utils/scope.js';
-import { refCandidates } from '../utils/machineRef.js';
+import { refCandidates, normRef } from '../utils/machineRef.js';
 import { normalizeStatus } from '../utils/status.js';
 import { computeActivity, type ActivityRow } from '../services/activity.service.js';
 import { computeTargets } from '../services/targets.service.js';
@@ -57,8 +58,9 @@ export const PLANT_TZ_MIN = 330;
 
 // ── machine families, in the plant's process order and vocabulary ───────────
 // A machine's FAMILY is the code with its trailing number stripped, aliases
-// folded, run-together words split — the client's lib/machineOrder rule,
-// kept in step by hand so the workbook's sections are the Dashboard's groups.
+// folded, run-together words split — the client's lib/machineOrder rule. It
+// is what a machine is filed under when nobody has said otherwise; filingBy,
+// below, is where somebody has.
 const FAMILY_ALIASES: Record<string, string> = { INTERNALSHOTBLASTING: 'ISB', SHOTBLASTING: 'ISB', SPINNING: 'SPG', CNCLATHE: 'CNC' };
 // The plant's own section names, in the order cylinders travel.
 const SECTIONS: { stem: string; title: string }[] = [
@@ -93,8 +95,50 @@ const sectionRank = (code: string): number => {
   return i < 0 ? SECTIONS.length : i;
 };
 const numTail = (code: string): number => Number((code.match(/(\d+)\s*$/) || [])[1] || 0);
-const flowCompare = (a: string, b: string): number =>
-  sectionRank(a) - sectionRank(b) || stemOf(a).localeCompare(stemOf(b)) || numTail(a) - numTail(b) || a.localeCompare(b);
+/** The step a code names, as the Dashboard's cards order by it (the client's
+ *  processCategory): cutting, SPG, bottom milling, furnace, then everything
+ *  after as one — which is what lets a card holding CNC06 and LATHE05 run by
+ *  number, while one holding SPG and cutting machines still lists cutting first. */
+const stepOf = (code: string): number => Math.min(sectionRank(code), SECTIONS.findIndex((s) => s.stem === 'ISB'));
+
+// ── where a machine is filed ────────────────────────────────────────────────
+// A code can spell the wrong family: LATHE05 is CNC-05 on the floor, and an
+// admin said so by putting it on the CNC card (Settings → Machine groups,
+// machine_groups). Every screen has bucketed by those groups since they
+// existed; this file went on reading codes, so the machine sat with the CNC
+// line on the Dashboard and under a section of its own — "Lathe" — in the
+// workbook downloaded from it. A machine in a saved group is filed with that
+// group, in every sheet and in the report email's summary; a machine in no
+// group keeps the family its code spells, so a plant with no groups gets the
+// workbook it always got.
+//
+// A group that IS one of the plant's sections keeps the book's name and place
+// for it — the card called "CNC" is CNC MACHINING — which it is when its name
+// spells that section: the stems and aliases a code is read by, or the
+// section's own title. Any other group is a section under the name the admin
+// gave it, placed where the earliest of its machines sits in the process.
+// Both are read off the group as SAVED, never off the machines in one export,
+// so a machine is filed the same way in a one-machine workbook as in the
+// whole plant's. And two cards stay two sections: with a "CNC" group and a
+// "CNC Lathe" group, one of them is CNC MACHINING and the other keeps its name.
+type Filing = { title: string; rank: number };
+const filingBy = (groups: { label?: string | null; machineRefs?: string[] | null }[]): ((code: string) => Filing) => {
+  const own = new Map<string, Filing>();
+  const taken = new Set<number>();
+  for (const g of groups) {
+    const label = String(g.label || '').trim();
+    const refs = (g.machineRefs || []).filter(Boolean);
+    if (!label || !refs.length) continue;
+    const spelt = normRef(label);
+    const named = SECTIONS.findIndex((s, i) => !taken.has(i) && (s.stem === (FAMILY_ALIASES[spelt] ?? spelt) || normRef(s.title) === spelt));
+    if (named >= 0) taken.add(named);
+    const filing: Filing = named >= 0
+      ? { title: SECTIONS[named].title, rank: named }
+      : { title: label, rank: Math.min(...refs.map(sectionRank)) };
+    for (const ref of refs) own.set(normRef(ref), filing);
+  }
+  return (code) => own.get(normRef(code)) ?? { title: familyOf(code), rank: sectionRank(code) };
+};
 
 const parseD = (v?: string): Date | null => {
   if (!v) return null;
@@ -206,7 +250,30 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const one = picked.length === 1 ? picked[0] : '';
   const only = picked.length ? picked : null;
 
-  const act = await computeActivity(scope, from, to, only);
+  // The groups are read fresh for every workbook, not through the 30 s cache
+  // the screens share: a report pulled the moment after a machine is moved to
+  // another card has to show the move.
+  const [act, savedGroups] = await Promise.all([
+    computeActivity(scope, from, to, only),
+    MachineGroup.find().select({ label: 1, machineRefs: 1 }).sort({ label: 1 }).lean(),
+  ]);
+  const filed = filingBy(savedGroups);
+  // One title, one place. A group somebody named "Lathe" and a machine whose
+  // code spells Lathe are one section on the page; they must not sit in two
+  // places in the flat sheets because the two were ranked separately.
+  const placeBy = new Map<string, number>();
+  for (const r of act.rows) {
+    const f = filed(r.code);
+    placeBy.set(f.title, Math.min(placeBy.get(f.title) ?? f.rank, f.rank));
+  }
+  const sectionOf = (code: string): string => filed(code).title;
+  const placeOf = (code: string): number => { const f = filed(code); return placeBy.get(f.title) ?? f.rank; };
+  // Sections in the order cylinders travel; inside one, the order its card
+  // lists them in — by step, then by machine number, so CNC-05 sits between
+  // CNC-04 and CNC06 whatever its code spells.
+  const flowCompare = (a: string, b: string): number =>
+    placeOf(a) - placeOf(b) || sectionOf(a).localeCompare(sectionOf(b))
+    || stepOf(a) - stepOf(b) || numTail(a) - numTail(b) || a.localeCompare(b);
   const rows = [...act.rows].sort((a, b) => flowCompare(a.code, b.code));
   const codes = rows.map((r) => r.code);
   const ids = [...new Set(codes.flatMap(refCandidates))];
@@ -348,8 +415,8 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const reasonedMs = plant.rows.reduce((n, r) => n + r.downtimeMs.idle + r.downtimeMs.stopped, 0);
   const tgtAll = [...tgtByMachine.values()].reduce((a, s) => ({ target: a.target + s.target, actual: a.actual + s.actual }), { target: 0, actual: 0 });
   const kv = (k: string, v: Cell, fmt?: Fmt): Row => ({ k, v: fmt ? { v: v as Scalar, fmt } : v });
-  const sections = [...new Map(rows.map((r) => [familyOf(r.code), sectionRank(r.code)])).entries()].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0])).map((x) => x[0]);
-  const membersOf = (sec: string): ActivityRow[] => rows.filter((r) => familyOf(r.code) === sec);
+  const sections = [...placeBy.entries()].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0])).map((x) => x[0]);
+  const membersOf = (sec: string): ActivityRow[] => rows.filter((r) => sectionOf(r.code) === sec);
   const sectionCounts = (sec: string): boolean => membersOf(sec).some((r) => counted.get(r.code.toUpperCase()));
 
   // ═══ 1 · Summary (cover) ═════════════════════════════════════════════════
@@ -577,7 +644,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     const has = !!counted.get(r.code.toUpperCase()) && heard(x);
     const hrs = reasonMsOf(x).map(hoursOf);
     const row: Row = {
-      name: nameOf(r.code), section: familyOf(r.code),
+      name: nameOf(r.code), section: sectionOf(r.code),
       size: x?.diaNames.length ? x.diaNames.join(' , ') : '',
       cycle: x?.dia?.cycleSec ?? null,
       norms: has ? norm(x) : null,
@@ -690,7 +757,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     const has = !!counted.get(r.code.toUpperCase());
     const asg = machineAssigned(r.code, touched);
     return {
-      name: nameOf(r.code), code: r.code, family: familyOf(r.code), type: r.type || '', now: statusNow(r.code), state: r.status === 'offline' ? 'signal lost' : r.status,
+      name: nameOf(r.code), code: r.code, family: sectionOf(r.code), type: r.type || '', now: statusNow(r.code), state: r.status === 'offline' ? 'signal lost' : r.status,
       live: r.live, readings: r.readings, firstSeen: r.firstSeen ? new Date(r.firstSeen) : null, lastSeen: r.lastSeen ? new Date(r.lastSeen) : null,
       production: has ? machineTotal(r.code, touched) : null, counter: r.productionFrom ? `from ${nameOf(r.productionFrom)}` : (r.productionKey || ''),
       runningMs: r.runningMs, idleMs: r.idleMs, stoppedMs: r.stoppedMs, offlineMs: r.offlineMs, availability: pct(r.runningMs, windowMs),
