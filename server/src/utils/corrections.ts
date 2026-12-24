@@ -16,6 +16,9 @@
 // books the period as the stated state. Both are in their own files; here is
 // what they share.
 import { MachineCorrection, type IMachineCorrection } from '../models/MachineCorrection.js';
+import type { IAssignmentSnapshot } from '../models/MachineAssignment.js';
+import type { IBreak } from '../models/AppConfig.js';
+import { breakOverlapMs } from './breaks.js';
 import { refCandidates } from './machineRef.js';
 
 export type Correction = IMachineCorrection & { _id: unknown };
@@ -97,6 +100,74 @@ export function cutOut(s: number, e: number, cuts: Interval[]): Interval[] {
 
 /** Whether a correction says anything about the period's TIME. */
 export const speaksOfTime = (c: Correction): boolean => !!c.time || !!c.state;
+
+/** A stop typed in for a machine entered by hand: off from here to there, and
+ *  why. It is all anybody can say about the time of a machine nothing measures
+ *  — so on such a machine it is the only entry about time the figures read. */
+export const isTypedStop = (c: Pick<Correction, 'state' | 'time' | 'pieces'>): boolean =>
+  c.state === 'stopped' && !c.time && c.pieces == null;
+
+/** A stretch of time a machine is held to one dia for — an assignment, or the
+ *  hours pieces were typed in for with the dia they were. */
+export interface Held {
+  machineRef: string; diaId?: unknown; snapshot: IAssignmentSnapshot;
+  effectiveFrom: Date; effectiveTo: Date | null;
+  assignedBy?: { id?: string; name?: string };
+}
+/** What a machine is held to once pieces are typed in for it.
+ *
+ *  An entry that names its dia is held to that dia for its own hours. On a
+ *  machine entered by hand (`byHand`) typed hours are the whole of it: a shift
+ *  nobody has entered yet is not a shift it fell behind in, and the hours the
+ *  person typed are the ones the form worked the target out for. The dia set on
+ *  such a machine stands in only for an entry nobody was asked the dia of. A
+ *  machine that got its collector since keeps its dia for every hour the named
+ *  entries leave. */
+export function heldTo(assigned: Held[], entries: Correction[] | undefined, byHand: boolean): Held[] {
+  const typed = (entries || []).filter((c) => c.pieces != null);
+  const named = typed.filter((c) => c.product);
+  if (!byHand && !named.length) return assigned;
+  const at = (c: Correction): Interval => ({ s: new Date(c.from).getTime(), e: new Date(c.to).getTime() });
+  const rest = assigned.flatMap((a) => {
+    const s = new Date(a.effectiveFrom).getTime(), e = a.effectiveTo ? new Date(a.effectiveTo).getTime() : Infinity;
+    const parts = byHand
+      ? typed.filter((c) => c.product === undefined).map(at).map((p) => ({ s: Math.max(p.s, s), e: Math.min(p.e, e) })).filter((p) => p.e > p.s)
+      : cutOut(s, e, named.map(at));
+    return parts.map((p) => ({ ...a, effectiveFrom: new Date(p.s), effectiveTo: p.e === Infinity ? null : new Date(p.e) }));
+  });
+  return [
+    ...named.map((c): Held => ({ machineRef: c.machineRef, diaId: c.product!.diaId, snapshot: c.product!, effectiveFrom: new Date(c.from), effectiveTo: new Date(c.to), assignedBy: c.createdBy })),
+    ...rest,
+  ].sort((a, b) => a.effectiveFrom.getTime() - b.effectiveFrom.getTime());
+}
+
+/** One dia of a machine entered by hand, over the hours typed for it: the pieces
+ *  made, and the pieces its cycle time sets for those hours, planned breaks out. */
+export interface MadeOf { dia: string; dims: string; stage: string; processingSec: number; from: string; to: string; pieces: number; target: number }
+/** What was typed in, dia by dia, inside [from, to]. */
+export function madeIn(held: Held[], entries: Correction[] | undefined, from: number, to: number, breaks: Pick<IBreak, 'start' | 'end'>[]): MadeOf[] {
+  const steps = correctSteps([], entries, from, to);
+  return held.flatMap((h) => {
+    const s = Math.max(h.effectiveFrom.getTime(), from), e = Math.min(h.effectiveTo ? h.effectiveTo.getTime() : to, to);
+    const sec = h.snapshot?.processingSec;
+    return e <= s || !sec ? [] : [{
+      dia: h.snapshot.diaName, dims: h.snapshot.dims || '', stage: h.snapshot.stageName, processingSec: sec,
+      from: new Date(s).toISOString(), to: new Date(e).toISOString(),
+      pieces: steps.reduce((n, st) => (st.t >= s && st.t < e ? n + st.made : n), 0),
+      target: (e - s - breakOverlapMs(s, e, breaks)) / 1000 / sec,
+    }];
+  });
+}
+
+/** The same, one line per dia however many times it came back on. */
+export const byProduct = (made: MadeOf[]): MadeOf[] => {
+  const out = new Map<string, MadeOf>();
+  for (const p of made) {
+    const k = `${p.dia}|${p.stage}|${p.processingSec}`, was = out.get(k);
+    out.set(k, was ? { ...was, to: p.to, pieces: was.pieces + p.pieces, target: was.target + p.target } : p);
+  }
+  return [...out.values()];
+};
 
 export interface TimeSplit { runningMs: number; idleMs: number; stoppedMs: number; darkMs: number }
 /** How the part [s, e) of a correction's period divides: the amounts the

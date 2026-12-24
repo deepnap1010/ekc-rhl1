@@ -30,7 +30,7 @@ import { MachineAssignment } from '../models/MachineAssignment.js';
 import { DowntimeEvent } from '../models/DowntimeEvent.js';
 import { MachineEvent } from '../models/MachineEvent.js';
 import { MachineCorrection } from '../models/MachineCorrection.js';
-import { timeSplitWithin, type Correction } from '../utils/corrections.js';
+import { timeSplitWithin, isTypedStop, type Correction } from '../utils/corrections.js';
 import { fail, asyncHandler } from '../utils/http.js';
 import { machineScope } from '../utils/scope.js';
 import { refCandidates, normRef } from '../utils/machineRef.js';
@@ -207,8 +207,9 @@ export interface WorkbookDigest {
   offlineMs: number;
   downtimeEvents: number;
   openNow: number;
-  /** `downtimeHours` null = every machine of the section is entered by hand. */
-  sections: { name: string; machines: number; production: number | null; target: number | null; achievement: number | null; availability: number | null; downtimeHours: number | null }[];
+  /** `byHand` = nothing measures any machine of the section; `downtimeHours` is
+   *  then the stops typed in for it, null when there are none. */
+  sections: { name: string; machines: number; byHand: boolean; production: number | null; target: number | null; achievement: number | null; availability: number | null; downtimeHours: number | null }[];
 }
 
 export const exportWorkbook = asyncHandler(async (req, res) => {
@@ -283,12 +284,15 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   // Machines whose pieces are typed in, a shift at a time. Nothing measures
   // their time, so every hours column is blank on their rows — a 0 there would
   // say they never stopped — and they are not in what availability divides by.
-  const byHand = new Set(rows.filter((r) => r.manual).flatMap((r) => refCandidates(r.code)).map((c) => c.toUpperCase()));
+  // The exception is a stop somebody typed in too (pipe cutting): it is
+  // downtime like any other, under its reason, wherever downtime is printed.
+  const handCodes = rows.filter((r) => r.manual).map((r) => r.code);
+  const byHand = new Set(handCodes.flatMap(refCandidates).map((c) => c.toUpperCase()));
   const measured = (list: ActivityRow[]): ActivityRow[] => list.filter((r) => !r.manual);
 
   const shifts = await loadShifts();
   const spanFilter = { machineId: { $in: ids }, startedAt: { $lte: act.to }, $or: [{ endedAt: null }, { endedAt: { $gte: from } }] };
-  const [labels, docs, current, spansAll, spans, prodEvents, prodCfg, targets, plant, askCfg] = await Promise.all([
+  const [labels, docs, current, spansAll, spans, prodEvents, prodCfg, targets, plant, askCfg, corrections] = await Promise.all([
     MachineLabel.find({}).select({ machineRef: 1, displayName: 1 }).lean(),
     Machine.find(codes.length ? { $or: [{ code: { $in: ids } }, { machineId: { $in: ids } }] } : { _id: null })
       .select({ code: 1, machineId: 1, type: 1, status: 1, manual: 1, lastReadingAt: 1, lastSeenAt: 1 }).lean(),
@@ -302,8 +306,11 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     getProdClassConfig(),
     // Targets exist per assignment; the engine caps a run at 92 days.
     to.getTime() - from.getTime() <= 92 * DAY_MS ? computeTargets(from, act.to, only ?? scope, 'assignment') : Promise.resolve(null),
-    computePlantReport(codes, from, act.to, tzMin, shifts, rows.filter((r) => r.manual).map((r) => r.code)),
+    computePlantReport(codes, from, act.to, tzMin, shifts, handCodes),
     getDowntimeAskConfig(),
+    // The error-correction book for the window, withdrawn entries included: the
+    // 'Corrections' sheet lists it, and the typed stops are read out of it.
+    MachineCorrection.find({ machineRef: { $in: ids }, from: { $lt: act.to }, to: { $gt: from } }).sort({ from: 1 }).limit(MAX_ROWS).lean(),
   ]);
 
   const nameOf = (() => {
@@ -364,7 +371,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   // mid-day gets that morning from here too.
   const monthStartDay = reportDay ? `${reportDay.slice(0, 7)}-01` : '';
   const monthStart = monthStartDay ? new Date(dayStartMs(monthStartDay, tzMin, shifts)) : from;
-  const prior = monthStartDay && monthStart < from ? await computePlantReport(codes, monthStart, from, tzMin, shifts) : null;
+  const prior = monthStartDay && monthStart < from ? await computePlantReport(codes, monthStart, from, tzMin, shifts, handCodes) : null;
   const priorTotal = (code: string, uptoDay: string): number =>
     (prior?.rows || []).filter((r) => r.code.toUpperCase() === code.toUpperCase() && r.day <= uptoDay).reduce((n, r) => n + r.total, 0);
   const sameMonth = (d: string): boolean => !!reportDay && d.slice(0, 7) === reportDay.slice(0, 7);
@@ -391,7 +398,15 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   // down on exactly the machines with a flaky collector: one more span in the
   // divisor, and not one minute of it in the time being divided. The span log
   // on the 'Downtime events' sheet still lists them, under Type.
-  const downSpans = spansAll.filter((s) => s.type !== 'offline' && !byHand.has(s.machineId.toUpperCase()));
+  //
+  // A stop typed in for a machine nobody measures is an event too: one entry,
+  // one stop, in the span log's own shape.
+  const typedStops = corrections.filter((c) => !c.revokedAt && byHand.has(c.machineRef.toUpperCase()) && isTypedStop(c)).map((c) => ({
+    machineId: c.machineRef, type: 'stopped' as const, startedAt: c.from, endedAt: c.to as Date | null,
+    reason: c.downtimeReason, reportedBy: c.createdBy?.name || '', reasonSource: 'hand' as const, reasonAt: c.createdAt as Date | null,
+    acknowledged: false, acknowledgedBy: '', acknowledgedAt: null as Date | null,
+  }));
+  const downSpans = [...spansAll.filter((s) => s.type !== 'offline' && !byHand.has(s.machineId.toUpperCase())), ...typedStops];
   const eventsBy = new Map<string, number>();
   for (const s of downSpans) eventsBy.set(s.machineId.toUpperCase(), (eventsBy.get(s.machineId.toUpperCase()) || 0) + 1);
   type TargetSum = { target: number; targetAdj: number; actual: number; assignedSec: number; downtimeSec: number; breakSec: number; operators: Set<string> };
@@ -426,6 +441,12 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const membersOf = (sec: string): ActivityRow[] => rows.filter((r) => sectionOf(r.code) === sec);
   const sectionCounts = (sec: string): boolean => membersOf(sec).some((r) => counted.get(r.code.toUpperCase()));
 
+  // A report on hand-entered machines alone has no runtime, idle or lost time to
+  // total — nothing measured any: blank on the cover, as in the rows, not 0:00.
+  const anyMeasured = measured(rows).length > 0;
+  const ifMeasured = <T,>(v: T): T | null => (anyMeasured ? v : null);
+  const ifDown = <T,>(v: T): T | null => (anyMeasured || stoppedMs > 0 ? v : null);
+
   // ═══ 1 · Summary (cover) ═════════════════════════════════════════════════
   const sectionRows: Row[] = sections.map((sec) => {
     const m = membersOf(sec);
@@ -434,9 +455,12 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     const asg = m.reduce((a, r) => { const x = machineAssigned(r.code, touched); return { pieces: a.pieces + x.pieces, target: a.target + x.target }; }, { pieces: 0, target: 0 });
     const timed = measured(m);
     const total = (f: (r: ActivityRow) => number): number | null => (timed.length ? timed.reduce((n, r) => n + f(r), 0) : null);
-    const delay = total((r) => delayHoursOf(r.code, touched));
+    // Downtime over ALL of them: a machine entered by hand adds what was typed
+    // in for it, and leaves the column blank when nothing was and nobody else has any.
+    const down = (f: (r: ActivityRow) => number): number | null => { const n = m.reduce((a, r) => a + f(r), 0); return timed.length || n > 0 ? n : null; };
+    const delay = down((r) => delayHoursOf(r.code, touched));
     const g = { family: sec, machines: m.length, production: prod, target: has ? Math.round(asg.target) : null,
-      runningMs: total((r) => r.runningMs), idleMs: total((r) => r.idleMs), stoppedMs: total((r) => r.stoppedMs), offlineMs: total((r) => r.offlineMs),
+      runningMs: total((r) => r.runningMs), idleMs: total((r) => r.idleMs), stoppedMs: down((r) => r.stoppedMs), offlineMs: total((r) => r.offlineMs),
       delay: delay == null ? null : round2(delay) };
     return { ...g, assigned: has ? asg.pieces : null, achieve: has ? pct(asg.pieces, asg.target) : null,
       avgDay: has ? fv(`{col:production}{row}/${avgDivisor}`, (prod || 0) / avgDivisor) : null, avgShift: has ? fv(`{col:avgDay}{row}/${nShifts}`, (prod || 0) / avgDivisor / nShifts) : null,
@@ -463,12 +487,13 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
         ...(targets ? [kv('Target (pieces, where a dia was assigned)', Math.round(tgtAll.target), 'int'), kv('Pieces made inside assigned hours', tgtAll.actual, 'int'), kv('Achievement vs target', pct(tgtAll.actual, tgtAll.target), 'pct0')]
           : [kv('Targets', 'not computed — window longer than 92 days')]),
         kv('Availability (runtime ÷ window)', availability, 'pct0'),
-        kv('Runtime', runningMs, 'dur'), kv('Idle', idleMs, 'dur'), kv('Stopped', stoppedMs, 'dur'), kv('Downtime (idle + stopped)', idleMs + stoppedMs, 'dur'),
-        kv('Signal lost (no data — not downtime)', offlineMs, 'dur'),
+        kv('Runtime', ifMeasured(runningMs), 'dur'), kv('Idle', ifMeasured(idleMs), 'dur'), kv('Stopped', ifDown(stoppedMs), 'dur'),
+        kv(anyMeasured ? 'Downtime (idle + stopped)' : 'Downtime (entered by hand)', ifDown(idleMs + stoppedMs), 'dur'),
+        kv('Signal lost (no data — not downtime)', ifMeasured(offlineMs), 'dur'),
         kv('Downtime events in window (idle + stopped)', downSpans.length, 'int'), kv('Downtime open now', openNow, 'int'),
         kv(`Downtime with no reason recorded (includes spans under the ${askCfg.askAfterMin}-min ask threshold)`, pct(noReasonMs, reasonedMs), 'pct0'),
       ] },
-    { title: 'BY SECTION', note: `PRODUCTION and TARGET from the plant grid; ACHIEVE % = pieces made inside assigned hours ÷ target; AVG / DAY = production ÷ ${workingDays} working day${workingDays === 1 ? '' : 's'}; DELAY HRS. from the downtime log (idle + stopped, while the machine was heard); runtime and availability from the activity engine.`,
+    { title: 'BY SECTION', note: `PRODUCTION and TARGET from the plant grid; ACHIEVE % = pieces made inside assigned hours ÷ target; AVG / DAY = production ÷ ${workingDays} working day${workingDays === 1 ? '' : 's'}; DELAY HRS. from the downtime log (idle + stopped, while the machine was heard)${typedStops.length ? ' and the stops entered by hand' : ''}; runtime and availability from the activity engine.`,
       columns: [
         { header: 'SECTION', key: 'family', width: 30 }, { header: 'MACHINES', key: 'machines', fmt: 'int' }, { header: 'PRODUCTION', key: 'production', fmt: 'int', style: 'input' },
         { header: 'TARGET', key: 'target', fmt: 'int' }, { header: 'PCS IN ASSIGNED HRS', key: 'assigned', fmt: 'int' }, { header: 'ACHIEVE %', key: 'achieve', fmt: 'pct0' },
@@ -481,8 +506,9 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
         { __style: 'grand', family: 'TOTAL', machines: fv('SUM({col:machines}{first}:{col:machines}{last})', rows.length), production: fv('SUM({col:production}{first}:{col:production}{last})', production),
           target: fv('SUM({col:target}{first}:{col:target}{last})', Math.round(tgtAll.target)), assigned: fv('SUM({col:assigned}{first}:{col:assigned}{last})', tgtAll.actual), achieve: pct(tgtAll.actual, tgtAll.target),
           avgDay: fv(`{col:production}{row}/${avgDivisor}`, production / avgDivisor), avgShift: fv(`{col:avgDay}{row}/${nShifts}`, production / avgDivisor / nShifts),
-          runningMs: fv('SUM({col:runningMs}{first}:{col:runningMs}{last})', runningMs), idleMs: fv('SUM({col:idleMs}{first}:{col:idleMs}{last})', idleMs), stoppedMs: fv('SUM({col:stoppedMs}{first}:{col:stoppedMs}{last})', stoppedMs),
-          delay: fv('SUM({col:delay}{first}:{col:delay}{last})', round2((idleMs + stoppedMs) / HOUR_MS)), offlineMs: fv('SUM({col:offlineMs}{first}:{col:offlineMs}{last})', offlineMs), availability },
+          runningMs: ifMeasured(fv('SUM({col:runningMs}{first}:{col:runningMs}{last})', runningMs)), idleMs: ifMeasured(fv('SUM({col:idleMs}{first}:{col:idleMs}{last})', idleMs)),
+          stoppedMs: ifDown(fv('SUM({col:stoppedMs}{first}:{col:stoppedMs}{last})', stoppedMs)), delay: ifDown(fv('SUM({col:delay}{first}:{col:delay}{last})', round2((idleMs + stoppedMs) / HOUR_MS))),
+          offlineMs: ifMeasured(fv('SUM({col:offlineMs}{first}:{col:offlineMs}{last})', offlineMs)), availability },
       ] },
     { title: 'NOT IN THIS WORKBOOK', note: NOT_INCLUDED, columns: [], rows: [] },
   ] };
@@ -673,12 +699,13 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
       target: x && x.targetTotal > 0 ? Math.round(x.targetTotal) : null,
       assigned: x && x.targetTotal > 0 ? x.assignedTotal : null,
       pctNorm: has && x && x.targetTotal > 0 ? fv('IF({col:target}{row}>0,{col:assigned}{row}/{col:target}{row},"")', x.assignedTotal / x.targetTotal) : null,
-      delay: r.manual ? null : fv(delayFormula, round2(hrs.reduce((n, v) => n + v, 0))),
+      // Entered by hand: the hours somebody typed in, and blank — not 0 — where nobody did.
+      delay: r.manual && !hrs.some((h) => h > 0) ? null : fv(delayFormula, round2(hrs.reduce((n, v) => n + v, 0))),
       offH: r.manual ? null : hoursOf(x?.downtimeMs.offline || 0),
       reasons: x?.reasonsText || '', status: withStatus ? statusNow(r.code) : '',
     };
     shiftCols.forEach((s, si) => { row[`s${si}`] = has ? piecesIn(r, x, s) : null; });
-    hrs.forEach((h, ri) => { row[reasonKey(ri)] = r.manual ? null : h; });
+    hrs.forEach((h, ri) => { row[reasonKey(ri)] = r.manual && !h ? null : h; });
     return row;
   };
   const pdwipColumns: Column[] = [
@@ -717,14 +744,14 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     const daily = m.reduce((n, r) => n + (md(r.code, reportDay || '')?.total || 0), 0);
     const cum = m.reduce((n, r) => n + cumTo(r.code, reportDay || ''), 0);
     const wd = new Set([...(prior?.rows || []).filter((x) => m.some((r) => r.code.toUpperCase() === x.code.toUpperCase()) && x.total > 0).map((x) => x.day), ...monthDays.filter((d) => m.some((r) => (md(r.code, d)?.total || 0) > 0))]).size;
-    const delay = (dayList: string[]): number | null => (measured(m).length ? round2(m.reduce((n, r) => n + delayHoursOf(r.code, dayList), 0)) : null);
+    const delay = (dayList: string[]): number | null => { const h = round2(m.reduce((n, r) => n + delayHoursOf(r.code, dayList), 0)); return measured(m).length || h > 0 ? h : null; };
     return { section: sec, machines: m.length, daily: has ? daily : measured(m).length ? 'no piece counter' : 'nothing entered', cum: has ? cum : null, wd: has ? wd : null, avg: has ? fv(`{col:cum}{row}/${mwd}`, cum / mwd) : null,
       delayDay: delay(reportDay ? [reportDay] : []), delayMonth: delay(monthDays) };
   });
   const statTotal = (c: string): number => sectionStats.reduce((n, r) => n + num(r[c]), 0);
   const report: Sheet = { name: 'PDWIP', landscape: true, blocks: reportDay ? [
     { title: `PRODUCTION REPORT — DATE ${dayLabel(reportDay)}`,
-      note: `The production day ${dayLabel(reportDay)} (${shifts[0]?.start || '07:00'} → ${shifts[0]?.start || '07:00'} next day) · ${scopeText}. NORMS/SHIFT = pieces a full shift makes at the assigned dia's cycle time; DAY NORM = the day's target for the hours a dia was assigned (planned breaks excluded) and NORMS vs ACTUAL compares the pieces made in those hours with it; blank = no dia assigned or no signal. Idle hours are the recorded idle/stopped spans while the machine was heard, filed under the operator's reason ("${NONE}" includes spans shorter than the ${askCfg.askAfterMin}-minute ask threshold); signal lost is kept apart. MONTHLY CUM. runs from the 1st of the month and is EARLIER THIS MONTH (the 1st up to the day before) + TOTAL; PRODUCTION ANALYSIS prints those earlier days in white.`,
+      note: `The production day ${dayLabel(reportDay)} (${shifts[0]?.start || '07:00'} → ${shifts[0]?.start || '07:00'} next day) · ${scopeText}. NORMS/SHIFT = pieces a full shift makes at the assigned dia's cycle time; DAY NORM = the day's target for the hours a dia was assigned (planned breaks excluded) and NORMS vs ACTUAL compares the pieces made in those hours with it; blank = no dia assigned or no signal. Idle hours are the recorded idle/stopped spans while the machine was heard, filed under the operator's reason ("${NONE}" includes spans shorter than the ${askCfg.askAfterMin}-minute ask threshold)${byHand.size ? '; on a machine entered by hand they are the stops entered for it, blank when there are none' : ''}; signal lost is kept apart. MONTHLY CUM. runs from the 1st of the month and is EARLIER THIS MONTH (the 1st up to the day before) + TOTAL; PRODUCTION ANALYSIS prints those earlier days in white.`,
       bands: pdwipBands(1), columns: pdwipColumns, rows: [...reportRows, totalRow('TOTAL', reportRows)], freezeCols: 1 },
     { title: `CURRENT MONTH'S CUMULATIVE STATISTICS — ${monthOf(reportDay)} to ${dayLabel(reportDay)}`,
       note: `AVG / DAY = TOTAL CUM. ÷ ${monthWorkingDays} working day${monthWorkingDays === 1 ? '' : 's'} (days this month with any output); WORKING DAYS per section is information only.`,
@@ -756,7 +783,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
 
   // ═══ 6 · Machines ═══════════════════════════════════════════════════════
   const machines: Sheet = { name: 'Machines', blocks: [{
-    note: `Production and target from the plant grid (the same figures as PRODUCTION ANALYSIS); runtime, idle, stopped and signal lost from the activity engine; downtime events from the span log.${byHand.size ? ' A machine marked "manual" has its pieces entered by hand for each shift; nothing measures its time, so those columns are blank.' : ''}`,
+    note: `Production and target from the plant grid (the same figures as PRODUCTION ANALYSIS); runtime, idle, stopped and signal lost from the activity engine; downtime events from the span log.${byHand.size ? ' A machine marked "manual" has its pieces entered by hand for each shift; nothing measures its time, so those columns are blank — but for Stopped and Downtime events where its stops were entered too.' : ''}`,
     columns: [
     { header: 'Machine', key: 'name', width: 18 }, { header: 'Code', key: 'code', width: 22 }, { header: 'Section', key: 'family', width: 26 }, { header: 'Type', key: 'type', width: 14 },
     { header: 'Status now', key: 'now', width: 12 }, { header: 'State in window', key: 'state', width: 14 }, { header: 'Sent data', key: 'live', width: 10 }, { header: 'Readings', key: 'readings', fmt: 'int' },
@@ -768,14 +795,18 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     { header: 'Target', key: 'target', fmt: 'int' }, { header: 'Pcs in assigned hrs', key: 'assigned', fmt: 'int' }, { header: 'Achievement', key: 'achievement', fmt: 'pct0' },
   ], rows: rows.map((r) => {
     const ev = eventsBy.get(r.code.toUpperCase()) || 0;
-    const dia = diaOf.get(r.code.toUpperCase());
+    // On a machine entered by hand, the dias are the ones typed with its pieces.
+    const ran = r.manual ? r.products ?? [] : null;
+    const once = (v: string[]): string => [...new Set(v)].join(', ');
+    const dia = ran ? { diaName: once(ran.map((p) => p.dia)), stageName: once(ran.map((p) => p.stage)), processingSec: ran.length === 1 ? ran[0].processingSec : null }
+      : diaOf.get(r.code.toUpperCase());
     const has = !!counted.get(r.code.toUpperCase());
     const asg = machineAssigned(r.code, touched);
     return {
       name: nameOf(r.code), code: r.code, family: sectionOf(r.code), type: r.type || '', now: statusNow(r.code), state: r.status === 'offline' ? 'signal lost' : r.status,
       live: r.live, readings: r.readings, firstSeen: r.firstSeen ? new Date(r.firstSeen) : null, lastSeen: r.lastSeen ? new Date(r.lastSeen) : null,
       production: has ? machineTotal(r.code, touched) : null, counter: r.manual ? 'entered by hand' : r.productionFrom ? `from ${nameOf(r.productionFrom)}` : (r.productionKey || ''),
-      ...(r.manual ? {} : {
+      ...(r.manual ? (ev ? { stoppedMs: r.stoppedMs, events: ev } : {}) : {
         runningMs: r.runningMs, idleMs: r.idleMs, stoppedMs: r.stoppedMs, offlineMs: r.offlineMs, availability: pct(r.runningMs, windowMs),
         events: ev, mtbf: ev ? r.runningMs / ev : null, mttr: ev ? downOf(r) / ev : null,
       }),
@@ -864,7 +895,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const reasonRows = [...byReason.entries()].sort((a, b) => a[0] - b[0]).map(([, a]) => a);
   const reasonSheet: Sheet = { name: 'Downtime by reason', blocks: [{
     title: `DOWNTIME BY REASON — ${period}`,
-    note: `Idle and stopped hours while the machine was heard, clipped to the window and split at every shift edge, filed under the operator's reason — the PDWIP idle band summed for the window. "${NONE}" includes spans shorter than the ${askCfg.askAfterMin}-minute ask threshold. Signal lost is not downtime and is not here.`,
+    note: `Idle and stopped hours while the machine was heard, clipped to the window and split at every shift edge, filed under the operator's reason — the PDWIP idle band summed for the window. "${NONE}" includes spans shorter than the ${askCfg.askAfterMin}-minute ask threshold. Signal lost is not downtime and is not here.${typedStops.length ? ' Stops entered by hand for a machine with no collector are here too, under the reason picked for them.' : ''}`,
     columns: [
       { header: 'REASON', key: 'reason', width: 28 }, { header: 'EVENTS', key: 'events', fmt: 'int' }, { header: 'HOURS', key: 'hrs', fmt: 'dec1', style: 'delay' }, { header: 'SHARE', key: 'share', fmt: 'pct0' },
       { header: 'IDLE HRS.', key: 'idle', fmt: 'dec1' }, { header: 'STOPPED HRS.', key: 'stopped', fmt: 'dec1' },
@@ -883,19 +914,19 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
 
   // ═══ 10 · Downtime events ═══════════════════════════════════════════════
   const downtimeSheet: Sheet = { name: 'Downtime events', blocks: [{
-    note: `The span log as recorded, signal-lost spans included (see Type; they are listed, never counted as downtime events) — not clipped to the machine's presence, as the review sheets are${spans.length >= MAX_ROWS ? `; the first ${MAX_ROWS} spans of the window — narrow the window for the rest` : ''}.`,
+    note: `The span log as recorded, signal-lost spans included (see Type; they are listed, never counted as downtime events) — not clipped to the machine's presence, as the review sheets are${spans.length >= MAX_ROWS ? `; the first ${MAX_ROWS} spans of the window — narrow the window for the rest` : ''}.${typedStops.length ? ' "by hand" under How = a stop somebody entered for a machine with no collector.' : ''}`,
     columns: [
       { header: 'Machine', key: 'name', width: 18 }, { header: 'Type', key: 'type', width: 10 }, { header: 'Started', key: 'startedAt', fmt: 'datetime', width: 18 }, { header: 'Ended', key: 'endedAt', fmt: 'datetime', width: 18 },
       { header: 'Duration', key: 'duration', fmt: 'dur' }, { header: 'In window', key: 'inWindow', fmt: 'dur' }, { header: 'Shift', key: 'shift', width: 10 },
       { header: 'Reason', key: 'reason', width: 26 }, { header: 'Given by', key: 'reportedBy', width: 16 }, { header: 'How', key: 'source', width: 10 }, { header: 'Reason at', key: 'reasonAt', fmt: 'datetime', width: 18 },
       { header: 'Acknowledged', key: 'ack', width: 12 }, { header: 'By', key: 'ackBy', width: 16 }, { header: 'At', key: 'ackAt', fmt: 'datetime', width: 18 },
     ],
-    rows: spans.map((s) => ({
+    rows: [...spans, ...typedStops].sort((a, b) => +new Date(a.startedAt) - +new Date(b.startedAt)).map((s) => ({
       name: nameOf(s.machineId), type: s.type === 'offline' ? 'signal lost' : s.type, startedAt: s.startedAt, endedAt: s.endedAt,
       duration: (s.endedAt ? new Date(s.endedAt).getTime() : Date.now()) - new Date(s.startedAt).getTime(), inWindow: clipMs(s.startedAt, s.endedAt, fromMs, toMs),
       shift: shiftNameAt(shifts, minuteOfDay(new Date(s.startedAt), tzMin)),
-      reason: s.reason || '', reportedBy: s.reportedBy || '', source: s.reasonSource === 'popup' ? 'popup' : s.reasonSource === 'edit' ? 'entered' : '', reasonAt: s.reasonAt,
-      ack: !!s.acknowledged, ackBy: s.acknowledgedBy || '', ackAt: s.acknowledgedAt,
+      reason: s.reason || '', reportedBy: s.reportedBy || '', source: s.reasonSource === 'popup' ? 'popup' : s.reasonSource === 'edit' ? 'entered' : s.reasonSource === 'hand' ? 'by hand' : '', reasonAt: s.reasonAt,
+      ack: s.reasonSource === 'hand' ? null : !!s.acknowledged, ackBy: s.acknowledgedBy || '', ackAt: s.acknowledgedAt,
     })),
   }] };
 
@@ -928,7 +959,8 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
       { header: 'Machine', key: 'name', width: 18 }, { header: 'Availability', key: 'availability', fmt: 'pct0' }, { header: 'Runtime', key: 'runningMs', fmt: 'dur' },
       { header: 'Downtime', key: 'downMs', fmt: 'dur' }, { header: 'Signal lost', key: 'offlineMs', fmt: 'dur' }, { header: 'Events', key: 'events', fmt: 'int' }, { header: 'MTBF', key: 'mtbf', fmt: 'dur' }, { header: 'MTTR', key: 'mttr', fmt: 'dur' },
     ],
-    rows: [...rows].filter((r) => r.readings > 0 || downOf(r) + r.offlineMs > 0).sort((a, b) => downOf(b) - downOf(a)).map((r) => {
+    // Not the ones entered by hand: with no runtime there is no availability and no MTBF.
+    rows: measured(rows).filter((r) => r.readings > 0 || downOf(r) + r.offlineMs > 0).sort((a, b) => downOf(b) - downOf(a)).map((r) => {
       const ev = eventsBy.get(r.code.toUpperCase()) || 0;
       return { name: nameOf(r.code), availability: pct(r.runningMs, windowMs), runningMs: r.runningMs, downMs: downOf(r), offlineMs: r.offlineMs, events: ev, mtbf: ev ? r.runningMs / ev : null, mttr: ev ? downOf(r) / ev : null };
     }),
@@ -937,26 +969,25 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   // ═══ 13 · Corrections — what a person said a machine really did ═════════
   // Every figure above that overlaps one of these periods reads the
   // correction, not the telemetry; the reviewer is owed the list.
-  const corrections = await MachineCorrection.find({ machineRef: { $in: ids }, from: { $lt: act.to }, to: { $gt: from } })
-    .sort({ from: 1 }).limit(MAX_ROWS).lean();
   const correctionSheet: Sheet = { name: 'Corrections', blocks: [{
     title: `ERROR CORRECTIONS — ${period}`,
     note: corrections.length
-      ? 'Periods for which a person corrected what the telemetry recorded (the error-correction book). Inside each period every sheet in this workbook uses the correction — pieces, running / idle / stopped — instead of the recorded data; time the correction leaves unaccounted is signal lost; "revoked" rows no longer apply and are listed for the record.'
+      ? 'Periods for which a person corrected what the telemetry recorded (the error-correction book). Inside each period every sheet in this workbook uses the correction — pieces, running / idle / stopped — instead of the recorded data; time the correction leaves unaccounted is signal lost; "revoked" rows no longer apply and are listed for the record.' + (byHand.size ? ' What is entered by hand for a machine with no collector — its pieces, its stops — is kept in the same book.' : '')
       : 'No corrections touch this window: every figure in this workbook is what the machines recorded.',
     columns: [
       { header: 'Machine', key: 'name', width: 18 }, { header: 'From', key: 'from', fmt: 'datetime', width: 18 }, { header: 'To', key: 'to', fmt: 'datetime', width: 18 },
       { header: 'Running', key: 'running', fmt: 'dur' }, { header: 'Idle', key: 'idle', fmt: 'dur' }, { header: 'Stopped', key: 'stopped', fmt: 'dur' }, { header: 'Unaccounted', key: 'dark', fmt: 'dur' },
-      { header: 'Pieces made', key: 'pieces', fmt: 'int' }, { header: 'Downtime reason', key: 'downtimeReason', width: 22 },
+      { header: 'Pieces made', key: 'pieces', fmt: 'int' }, { header: 'Dia', key: 'dia', width: 18 }, { header: 'Downtime reason', key: 'downtimeReason', width: 22 },
       { header: 'Why corrected', key: 'reason', width: 40 }, { header: 'By', key: 'by', width: 16 }, { header: 'Entered', key: 'at', fmt: 'datetime', width: 18 },
       { header: 'Revoked', key: 'revoked', width: 10 }, { header: 'Revoked by', key: 'revokedBy', width: 16 }, { header: 'Revoked at', key: 'revokedAt', fmt: 'datetime', width: 18 },
     ],
     rows: corrections.map((c) => {
       const ts = timeSplitWithin(c as Correction, new Date(c.from).getTime(), new Date(c.to).getTime());
+      const split = byHand.has(c.machineRef.toUpperCase()) ? null : ts;   // a stop typed in says when it was off, and nothing about running
       return {
         name: nameOf(c.machineRef), from: c.from, to: c.to,
-        running: ts ? ts.runningMs : null, idle: ts ? ts.idleMs : null, stopped: ts ? ts.stoppedMs : null, dark: ts ? ts.darkMs : null,
-        pieces: c.pieces, downtimeReason: c.downtimeReason || '',
+        running: split ? split.runningMs : null, idle: split ? split.idleMs : null, stopped: ts ? ts.stoppedMs : null, dark: split ? split.darkMs : null,
+        pieces: c.pieces, dia: c.product?.diaName || '', downtimeReason: c.downtimeReason || '',
         reason: c.reason, by: c.createdBy?.name || '', at: c.createdAt, revoked: c.revokedAt ? 'yes' : '', revokedBy: c.revokedBy?.name || '', revokedAt: c.revokedAt,
       };
     }),
@@ -976,7 +1007,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     availability, runningMs, idleMs, stoppedMs, offlineMs,
     downtimeEvents: downSpans.length, openNow,
     sections: sectionRows.map((r) => ({
-      name: String(r.family), machines: numOrNull(r.machines) ?? 0, production: numOrNull(r.production),
+      name: String(r.family), machines: numOrNull(r.machines) ?? 0, byHand: !measured(membersOf(String(r.family))).length, production: numOrNull(r.production),
       target: numOrNull(r.target), achievement: numOrNull(r.achieve), availability: numOrNull(r.availability),
       downtimeHours: numOrNull(r.delay),
     })),

@@ -33,8 +33,8 @@ export default function Corrections() {
             <div className="min-w-0">
               <h2 className="font-semibold text-sm text-primary">Who may correct</h2>
               <p className="text-xs text-steel mt-0.5">
-                Roles &amp; Permissions → the <b>Corrections</b> module: <b>view</b> opens this page and reads the book, <b>create</b> records a correction and adds production to a machine entered by hand, <b>delete</b> revokes one. Super admins have all three.
-                A person corrects only the machines assigned to them (every machine when none are). Every correction and revocation goes to the audit log with who, when and why; a wrong correction is revoked, never deleted. The production you added yourself you may change yourself; changing somebody else's needs <b>delete</b>.
+                Roles &amp; Permissions → <b>Error correction</b>, the last row: <b>view</b> opens this page and reads the book, <b>create</b> records a correction and adds production — on pipe cutting, downtime too — to a machine entered by hand, <b>delete</b> revokes one. Super admins have all three.
+                A person corrects only the machines assigned to them (every machine when none are). Every correction and revocation goes to the audit log with who, when and why; a wrong correction is revoked, never deleted. What you added to a machine entered by hand you may change yourself; changing somebody else's needs <b>delete</b>.
               </p>
             </div>
           </div>

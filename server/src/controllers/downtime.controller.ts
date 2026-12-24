@@ -3,6 +3,7 @@ import type { FilterQuery, PipelineStage } from 'mongoose';
 import { DowntimeEvent } from '../models/DowntimeEvent.js';
 import type { IDowntimeEvent } from '../models/DowntimeEvent.js';
 import { Machine } from '../models/Machine.js';
+import { MachineCorrection } from '../models/MachineCorrection.js';
 import { MachineEvent } from '../models/MachineEvent.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { ok, fail, asyncHandler } from '../utils/http.js';
@@ -21,6 +22,36 @@ type Actor = { _id?: unknown; name?: string; isSuperAdmin?: boolean; assignedMac
 const MAX_MS = 20000; // query-time ceiling so one slow scan can't hang a request
 // Only return the columns the table actually renders — keeps payloads small at scale.
 const LIST_FIELDS = 'machineId type startedAt endedAt durationMs reason reportedBy reasonSource reasonAt acknowledged acknowledgedBy acknowledgedAt';
+
+// ── stops typed in by hand ───────────────────────────────────────────────────
+// A pipe cutting machine with no collector on it has no spans: nothing was
+// listening. Its stops are typed in and live in the error-correction book (POST
+// /corrections), signed and revocable like the pieces beside them. This page
+// answers "what was down, and why", so it reads them with the spans, in the
+// spans' own shape — from the book every time, never copied into the log, so
+// that one withdrawn there is gone here. Only machines entered by hand: a
+// correction on a measured one describes spans the log already holds, and would
+// be counted twice. They come reviewed: whoever typed one has accounted for it.
+type InnerStage = Exclude<PipelineStage, PipelineStage.Merge | PipelineStage.Out>;
+/** The stages that read them, narrowed by the very match the spans get.
+ *  Empty on a plant with no such machine. */
+async function typedStops(q: FilterQuery<IDowntimeEvent>): Promise<InnerStage[]> {
+  const codes = (await Machine.find({ manual: true }).select({ code: 1 }).lean()).flatMap((m) => (m.code ? [m.code] : []));
+  if (!codes.length) return [];
+  return [
+    { $match: { machineRef: { $in: codes }, revokedAt: null, state: 'stopped', time: null, pieces: null } },   // utils/corrections isTypedStop
+    { $project: {
+      machineId: '$machineRef', type: { $literal: 'stopped' }, startedAt: '$from', endedAt: '$to', durationMs: { $subtract: ['$to', '$from'] },
+      reason: '$downtimeReason', reportedBy: '$createdBy.name', reasonSource: { $literal: 'hand' }, reasonAt: '$createdAt', acknowledged: { $literal: true },
+    } },
+    { $match: q as PipelineStage.Match['$match'] },
+  ];
+}
+/** The same, as a stage of an aggregation over the span log. */
+const andTyped = async (q: FilterQuery<IDowntimeEvent>): Promise<PipelineStage[]> => {
+  const pipeline = await typedStops(q);
+  return pipeline.length ? [{ $unionWith: { coll: MachineCorrection.collection.name, pipeline } }] : [];
+};
 
 // GET /downtime — list events, paginated + filtered. Index-backed sort on startedAt.
 export const listDowntime = asyncHandler(async (req, res) => {
@@ -70,11 +101,21 @@ export const listDowntime = asyncHandler(async (req, res) => {
 
   const unfiltered = Object.keys(q).length === 0;
   const skip = (page - 1) * limit;
-  const [items, total] = await Promise.all([
-    DowntimeEvent.find(q).select(LIST_FIELDS).sort({ startedAt: -1 }).skip(skip).limit(limit).maxTimeMS(MAX_MS).lean(),
+  const byHand = await typedStops(q);
+  const typed = byHand.length
+    ? await MachineCorrection.aggregate<{ startedAt: Date }>([...byHand, { $sort: { startedAt: -1 } }]).option({ maxTimeMS: MAX_MS }) : [];
+  // One page out of two lists, both newest first. The typed one is short and
+  // read whole; it can push a span down by at most its own length, so the page
+  // starts no further up the log than that.
+  const at = Math.max(0, skip - typed.length);
+  const [spans, count] = await Promise.all([
+    DowntimeEvent.find(q).select(LIST_FIELDS).sort({ startedAt: -1 }).skip(at).limit(skip + limit - at).maxTimeMS(MAX_MS).lean(),
     // Unfiltered total comes from collection metadata — O(1) instead of a full scan.
     unfiltered ? DowntimeEvent.estimatedDocumentCount() : DowntimeEvent.countDocuments(q).maxTimeMS(MAX_MS),
   ]);
+  const items = !typed.length ? spans
+    : [...spans, ...typed].sort((a, b) => +new Date(b.startedAt) - +new Date(a.startedAt)).slice(skip - at, skip - at + limit);
+  const total = count + typed.length;
 
   return ok(res, items, { total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) });
 });
@@ -127,6 +168,7 @@ export const downtimeSummary = asyncHandler(async (req, res) => {
   // ($facet fans out in-memory after a single scan, instead of three separate scans).
   const [agg] = await DowntimeEvent.aggregate([
     { $match: matchStage as PipelineStage.Match['$match'] },
+    ...await andTyped(matchStage),
     { $addFields: { _clip: clipExpr } },
     {
       $facet: {
@@ -405,6 +447,7 @@ export const downtimeReasons = asyncHandler(async (req, res) => {
   ];
   const [agg] = await DowntimeEvent.aggregate([
     { $match: match as PipelineStage.Match['$match'] },
+    ...await andTyped(match),
     { $addFields: { _clip: clip, _min: { $floor: { $divide: [sinceMidnight, 60_000] } } } },
     { $addFields: { _shift: shiftSwitchExpr(shifts, '$_min'), _hour: { $floor: { $divide: ['$_min', 60] } } } },
     {

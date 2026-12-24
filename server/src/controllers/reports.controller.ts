@@ -79,7 +79,9 @@ export const reliabilityReport = asyncHandler(async (req, res) => {
   const evBy = new Map<string, number>(agg.map((d) => [d._id as string, d.events as number]));
 
   const machines = act.rows
-    .filter((r) => r.readings > 0 || r.idleMs + r.stoppedMs + r.offlineMs > 0)
+    // Not a machine entered by hand, even one with stops typed in: with no
+    // runtime behind it, its availability would read 0%.
+    .filter((r) => !r.manual && (r.readings > 0 || r.idleMs + r.stoppedMs + r.offlineMs > 0))
     .map((r) => {
       const downtimeMs = r.idleMs + r.stoppedMs + r.offlineMs;
       const events = evBy.get(r.code) || 0;

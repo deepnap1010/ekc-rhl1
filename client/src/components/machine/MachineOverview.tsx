@@ -15,7 +15,7 @@ import { ProductionHistoryModal } from '../ProductionHistory';
 import { useAuthStore } from '../../store/auth';
 import { machineApi, downtimeApi } from '../../api/endpoints';
 import TargetPanel from './TargetPanel';
-import { AddProductionButton, ManualProductionModal, ManualShifts, useCanAddProduction } from './ManualMachine';
+import { AddProductionButton, ManualProductionModal, ManualShifts, ManualStops, useCanAddProduction } from './ManualMachine';
 import { StatusPill } from '../ui';
 import PressureRing from '../PressureRing';
 import Sparkline from '../Sparkline';
@@ -260,7 +260,7 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
       )}
 
       {/* Operator target — what am I making, what's the target, how far am I */}
-      {win && <TargetPanel code={String(id)} actRow={actRow} dayFrom={winFromISO as string} dayTo={winToISO as string} label={winLabel} />}
+      {win && (!byHand || actRow) && <TargetPanel code={String(id)} actRow={actRow} dayFrom={winFromISO as string} dayTo={winToISO as string} label={winLabel} />}
 
       {/* Equal-height cards (the grid stretches each card in a row to match). */}
       <div className="grid lg:grid-cols-2 gap-4">
@@ -351,7 +351,11 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
               <div className="label mb-2">Shift timing</div>
               {win && <ManualShifts code={rawCode} from={winFromISO as string} to={winToISO as string}
                 onAdd={canAdd ? (a, z) => setEntry({ from: a, to: z }) : undefined} />}
-              <div className="text-[11px] text-steel mt-3">No collector measures this machine, so there is no runtime, idle or stopped time to show.</div>
+              {win && <ManualStops code={rawCode} from={winFromISO as string} to={winToISO as string}
+                takes={machine.takesDowntime} downMs={actRow?.stoppedMs} />}
+              <div className="text-[11px] text-steel mt-3">
+                No collector measures this machine, so there is no {machine.takesDowntime ? 'runtime or idle time to show. Its downtime is what is entered here.' : 'runtime, idle or stopped time to show.'}
+              </div>
             </>
           ) : (<>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">

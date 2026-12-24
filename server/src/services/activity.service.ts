@@ -19,7 +19,10 @@ import { lineLinkFor, normRef } from '../config/lineLinks.js';
 import { derivedCounterFor } from '../config/derivedCounters.js';
 import { derivedEvents } from './derivedCounter.service.js';
 import { counterKeyIn, counterKeys } from './counterKey.service.js';
-import { loadCorrections, overlapOf, piecesWithin, timeSplitWithin } from '../utils/corrections.js';
+import { loadCorrections, overlapOf, piecesWithin, timeSplitWithin, isTypedStop, heldTo, madeIn, byProduct, type MadeOf } from '../utils/corrections.js';
+import { loadBreaks } from '../utils/breaks.js';
+import { refCandidates } from '../utils/machineRef.js';
+import { MachineAssignment } from '../models/MachineAssignment.js';
 
 export interface ActivityRow {
   code: string;
@@ -28,9 +31,11 @@ export interface ActivityRow {
   status: string;            // dominant state during the range — 'manual' on a row nobody measures
   // A hand-made machine (POST /machines) with nothing recorded about it in
   // this window: its pieces are typed in, a shift at a time, and its time is
-  // not measured by anybody. All four buckets are 0 because there is nothing
-  // to say, NOT because it stood still — so every surface that divides by
-  // time, ranks by it, or prints it leaves these rows out.
+  // not measured by anybody. Running, idle and signal lost are 0 because there
+  // is nothing to say, NOT because it stood still — so every surface that
+  // divides by time, ranks by it, or prints it leaves these rows out. `stoppedMs`
+  // is the one that can be known: the stops somebody typed in (pipe cutting
+  // only). It counts as downtime everywhere; 0 there still means "none entered".
   manual: boolean;
   live: boolean;             // machine actually sent data in the range
   readings: number;
@@ -50,6 +55,10 @@ export interface ActivityRow {
   // so a surface can show it instead of quietly losing it.
   unaccountedMs: number;
   production: number | null; // counter delta over the range
+  // On a machine entered by hand, those pieces dia by dia, each against what the
+  // hours typed for it should have made. Pieces typed without a dia are in
+  // `production` and on no line here: they have no target.
+  products?: MadeOf[];
   productionKey: string | null;
   // Set when this machine's count was made by the machine UPSTREAM of it: the
   // code that counted, and how far behind that count runs here (see
@@ -791,9 +800,18 @@ async function applyCorrections(
   const corr = await loadCorrections(rows.map((r) => r.code), fromD, endD);
   if (!corr.size) return;
   const fromMs = fromD.getTime(), endMs = endD.getTime(), windowMs = endMs - fromMs;
+  const byHand = rows.filter((r) => r.manual && corr.get(r.code.toUpperCase())?.some((c) => c.pieces != null)).map((r) => r.code);
+  const [breaks, set] = !byHand.length ? [[], []] : await Promise.all([loadBreaks(), MachineAssignment.find({
+    machineRef: { $in: byHand.flatMap(refCandidates) }, effectiveFrom: { $lte: endD },
+    $or: [{ effectiveTo: null }, { effectiveTo: { $gte: fromD } }],
+  }).lean()]);
   for (const row of rows) {
     const list = corr.get(row.code.toUpperCase());
     if (!list?.length) continue;
+    if (byHand.includes(row.code)) {
+      const its = set.filter((a) => a.machineRef.toUpperCase() === row.code.toUpperCase());
+      row.products = byProduct(madeIn(heldTo(its, list, true), list, fromMs, endMs, breaks));
+    }
     const fixed = new Set<'runningMs' | 'idleMs' | 'stoppedMs'>();
     // The engine's envelope for this row: outside it the part was dark.
     const es = row.firstSeen ? Math.max(new Date(row.firstSeen).getTime(), fromMs) : null;
@@ -811,8 +829,10 @@ async function applyCorrections(
         const was = ctx.rawPiecesIn(row.code, o.s, o.e) ?? raw?.production ?? 0;
         row.production = Math.max(0, (row.production ?? 0) - was + piecesWithin(c, fromMs, endMs));
       }
-      // Pieces only for a hand-made machine: there is no signal on it, so a
-      // running or idle figure would be a guess counted as a measurement.
+      // No signal on a hand-made machine, so a running or idle figure would be
+      // a guess counted as a measurement. What is taken is a stop somebody
+      // typed in — from, to and why (utils/corrections isTypedStop).
+      if (row.manual && isTypedStop(c)) row.stoppedMs += o.e - o.s;
       const ts = row.manual ? null : timeSplitWithin(c, o.s, o.e);
       if (ts) {
         row.runningMs -= raw?.runningMs ?? 0; row.idleMs -= raw?.idleMs ?? 0;

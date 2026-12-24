@@ -218,7 +218,16 @@ export default function Downtime() {
                         {e.durationMs ? fmtDuration(e.durationMs) : (e.endedAt ? '—' : 'Ongoing')}
                       </td>
                       <td className="px-4 py-3">
-                        {e.reason ? (
+                        {e.reasonSource === 'hand' ? (
+                          // Typed in with its reason, for a machine with no collector.
+                          // It is changed where it was entered, not on this row.
+                          <span className="block text-xs text-primary" title="Entered by hand with “Add production”">
+                            {e.reason}
+                            <span className="block text-[10px] text-steel/60">
+                              — {e.reportedBy || 'unknown'}{e.reasonAt ? ` · ${fmtTime(e.reasonAt)}` : ''} · by hand
+                            </span>
+                          </span>
+                        ) : e.reason ? (
                           <button
                             onClick={() => setReasonModal(e)}
                             className="group/r text-left"
@@ -244,7 +253,9 @@ export default function Downtime() {
                         )}
                       </td>
                       <td className="px-4 py-3">
-                        {e.acknowledged ? (
+                        {e.reasonSource === 'hand' ? (
+                          <span className="text-xs text-steel" title="Whoever entered it has accounted for it">—</span>
+                        ) : e.acknowledged ? (
                           <button
                             onClick={() => ackMut.mutate({ id: e._id, acknowledged: false })}
                             className="inline-flex items-center gap-1.5 text-xs text-accent hover:text-accent/80"

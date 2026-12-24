@@ -19,7 +19,9 @@ import { counterKeys, windowKeys } from '../services/counterKey.service.js';
 import { getProfile } from '../config/machineProfiles.js';
 import { machineScope } from '../utils/scope.js';
 import { computeActivity, stepEvents, PROD_STEP_PER_MIN } from '../services/activity.service.js';
-import { loadCorrections, correctSteps, inPiecesPeriod, piecesWithin } from '../utils/corrections.js';
+import { loadCorrections, correctSteps, inPiecesPeriod, piecesWithin, overlapOf, isTypedStop, heldTo, madeIn } from '../utils/corrections.js';
+import { loadBreaks } from '../utils/breaks.js';
+import { productOn } from '../utils/cycleTime.js';
 import { daysOf, dayStartMs, shiftLengthSec } from '../services/plantReport.service.js';
 import { loadShifts } from './config.controller.js';
 import { PLANT_TZ_MIN } from './export.controller.js';
@@ -28,12 +30,14 @@ import { readingSignature, pickColumns } from '../utils/history.js';
 import { MachineLabel } from '../models/MachineLabel.js';
 import { MachineGroup, type IMachineGroup } from '../models/MachineGroup.js';
 import { MachineAssignment } from '../models/MachineAssignment.js';
+import { MachineCorrection } from '../models/MachineCorrection.js';
+import { DiaConfig } from '../models/DiaConfig.js';
 import { ScheduledAssignment } from '../models/ScheduledAssignment.js';
 import { CounterKeyMemo } from '../models/CounterKeyMemo.js';
 import { OperatorSession } from '../models/OperatorSession.js';
 import { invalidateProductionReads } from '../utils/prodclass.js';
 import { AuditLog } from '../models/AuditLog.js';
-import { refMatch, normRef } from '../utils/machineRef.js';
+import { refMatch, refCandidates, normRef, isPipeCutting, namesOf } from '../utils/machineRef.js';
 import { excludedPiecesBy } from '../utils/prodclass.js';
 import { normalizeStatus, sessionStateAt } from '../utils/status.js';
 import { userCan } from '../middleware/auth.js';
@@ -73,6 +77,21 @@ type LeanMachine = IMachine & {
 // keeps the readings), and none of it is this machine's latest anything.
 const BY_HAND = { $and: [{ $eq: ['$manual', true] }, { $not: ['$lastReadingAt'] }] };
 
+/** Which machines have their downtime typed in: entered by hand, and on pipe
+ *  cutting (utils/machineRef). Every list the screens read carries the answer
+ *  (`takesDowntime`), so the button is where the server will take the entry and
+ *  nowhere else. Cached under the groups' key: saving a group drops both. */
+async function downtimeTakers(): Promise<(code: unknown) => boolean> {
+  const codes = await cached('machinegroups:downtime', 30_000, async () => {
+    const [made, groups] = await Promise.all([
+      Machine.find({ manual: true, lastReadingAt: null }).select({ code: 1, name: 1 }).lean(),
+      MachineGroup.find().select({ label: 1, machineRefs: 1 }).lean(),
+    ]);
+    return made.filter((m) => isPipeCutting(m, groups)).map((m) => String(m.code || '').toUpperCase());
+  });
+  return (code) => codes.includes(String(code || '').toUpperCase());
+}
+
 // GET /machines — paginated, filterable list.
 // Each machine is enriched with its latest telemetry payload (`latestData`) and
 // plant name in ONE aggregation: a $lookup sub-pipeline reads exactly 1 telemetry
@@ -102,7 +121,7 @@ export const listMachines = asyncHandler(async (req, res) => {
   const lim  = Math.min(Number(limit) || 60, 200);
   const skip = (Number(page) - 1) * lim;
 
-  const [items, total] = await Promise.all([
+  const [items, total, takes] = await Promise.all([
     Machine.aggregate([
       { $match: match },
       { $sort: sortMap[sort] || { name: 1 } },
@@ -137,11 +156,12 @@ export const listMachines = asyncHandler(async (req, res) => {
       { $project: { _latest: 0, _plant: 0 } },
     ]),
     Machine.countDocuments(match),
+    downtimeTakers(),
   ]);
 
   // Flatten any nested telemetry payloads (e.g. { active: { "I0.0": 1 } }) so the
   // UI renders every signal as a flat key->value.
-  const enriched = items.map((it) => ({ ...it, latestData: flattenData(it.latestData) }));
+  const enriched = items.map((it) => ({ ...it, latestData: flattenData(it.latestData), ...(takes(it.code) && { takesDowntime: true }) }));
 
   return ok(res, enriched, { total, page: Number(page), limit: lim });
 });
@@ -183,8 +203,9 @@ export const machineActivity = asyncHandler(async (req, res) => {
   // same minute shares one computation.
   const scope = machineScope(req.user as ScopeUser);
   const key = `activity:${(scope || []).join(',') || '*'}:${fromD.toISOString()}:${toD.toISOString()}`;
-  const act = await cached(key, 20_000, () => computeActivity(scope, fromD, toD));
-  return ok(res, act.rows, { from: act.from.toISOString(), to: act.to.toISOString(), windowMs: act.windowMs });
+  const [act, takes] = await Promise.all([cached(key, 20_000, () => computeActivity(scope, fromD, toD)), downtimeTakers()]);
+  const rows = act.rows.map((r) => (r.manual && takes(r.code) ? { ...r, takesDowntime: true } : r));
+  return ok(res, rows, { from: act.from.toISOString(), to: act.to.toISOString(), windowMs: act.windowMs });
 });
 
 // GET /machines/:code/timeline?from&to — the machine's minute-level CHANGE log:
@@ -494,6 +515,7 @@ export const getMachine = asyncHandler(async (req, res) => {
 
   return ok(res, {
     ...m,
+    ...(byHand && (await downtimeTakers())(ref) && { takesDowntime: true }),
     // identity (normalized)
     id: mid,
     machineId: mid,
@@ -794,9 +816,30 @@ export const machineHistory = asyncHandler(async (req, res) => {
   });
 });
 
-/** What was typed in for a hand-entered machine, shift by shift: every shift
- *  that [from, to] touches, with its own times. */
-async function enteredShifts(refs: string[], from: Date, to: Date, user: AuthUser | undefined): Promise<Record<string, unknown>[]> {
+/** The products the "Add production" form offers for one machine: every dia in use
+ *  with the stage and cycle time this machine makes it at, the names of the ones
+ *  nobody has given it a time for, and the one it is most likely on — typed last, or
+ *  set on the machine since. Read with the shift, so entering production needs no
+ *  right to see or change the dias themselves. `downtime` says whether the form asks
+ *  for its downtime too. */
+async function productsFor(code: string, name: string | undefined): Promise<{ dias: Record<string, unknown>[]; untimed: string[]; suggest: string | null; downtime: boolean }> {
+  const [dias, groups, on, last, takes] = await Promise.all([
+    DiaConfig.find({ active: true }).sort({ name: 1 }).lean(),
+    MachineGroup.find().select({ label: 1, machineRefs: 1 }).lean(),
+    MachineAssignment.findOne({ machineRef: refMatch(code), effectiveTo: null }).sort({ effectiveFrom: -1 }).lean(),
+    MachineCorrection.findOne({ machineRef: { $in: refCandidates(code) }, revokedAt: null, 'product.diaId': { $exists: true } }).sort({ createdAt: -1 }).lean(),
+    downtimeTakers(),
+  ]);
+  const names = namesOf({ code, name }, groups);
+  const made = dias.map((d) => ({ d, p: productOn(d, code, names, on?.stageKey) }));
+  const runs = made.flatMap(({ d, p }) => (p ? [{ id: p.diaId, name: d.name, dims: p.dims, stage: p.stageName, sec: p.processingSec }] : []));
+  const likely = on && (!last || new Date(on.effectiveFrom) > new Date(last.createdAt)) ? String(on.diaId) : last?.product?.diaId;
+  return { dias: runs, untimed: made.filter((x) => !x.p).map((x) => x.d.name), suggest: runs.find((r) => r.id === likely)?.id ?? null, downtime: takes(code) };
+}
+
+/** What was typed in for a hand-entered machine: its pieces, shift by shift —
+ *  every shift that [from, to] touches, with its own times — and its stops. */
+async function enteredByHand(refs: string[], from: Date, to: Date, user: AuthUser | undefined): Promise<{ shifts: Record<string, unknown>[]; stops: Record<string, unknown>[] }> {
   const defs = await loadShifts();
   const a = from.getTime(), z = to.getTime();
   // From the day before: a night shift that opened yesterday reaches into today.
@@ -807,12 +850,27 @@ async function enteredShifts(refs: string[], from: Date, to: Date, user: AuthUse
     }))
     .filter((s) => s.from < z && s.to > a)
     .sort((x, y) => x.from - y.from);
-  if (!touched.length) return [];
-  const book = await loadCorrections(refs, new Date(touched[0].from), new Date(Math.max(...touched.map((s) => s.to))));
-  const entered = (book.get(refs[0].toUpperCase()) || []).filter((c) => c.pieces != null);
+  const book = await loadCorrections(refs, new Date(Math.min(a, ...touched.map((s) => s.from))), new Date(Math.max(z, ...touched.map((s) => s.to))));
+  const onBook = book.get(refs[0].toUpperCase()) || [];
+  const entered = onBook.filter((c) => c.pieces != null);
+  // An entry typed before products were asked for reads the dia set on the machine.
+  const set = !entered.some((c) => c.product === undefined) ? [] : await MachineAssignment.find({
+    machineRef: { $in: refs.flatMap(refCandidates) }, effectiveFrom: { $lte: to }, $or: [{ effectiveTo: null }, { effectiveTo: { $gte: from } }],
+  }).lean();
+  const held = heldTo(set, entered, true), breaks = await loadBreaks();
   const mayEnter = userCan(user, 'corrections', 'create');
   const me = String(user?._id || '');
-  return touched.map((s) => {
+  // A stop has its own two times and belongs to no shift: ten to eleven, or
+  // half past two to half past three across the handover. `ms` is the part of
+  // it inside this window, which is what the machine's downtime here adds up.
+  const stops = onBook.filter(isTypedStop).flatMap((c) => {
+    const o = overlapOf(c, a, z);
+    return !o ? [] : [{
+      from: new Date(c.from).toISOString(), to: new Date(c.to).toISOString(), ms: o.e - o.s, reason: c.downtimeReason,
+      ...((mayEnter || userCan(user, 'corrections', 'delete')) && { id: String(c._id), by: c.createdBy?.name || '', mine: !!me && c.createdBy?.id === me }),
+    }];
+  });
+  const shifts = touched.map((s) => {
     const said = entered.filter((c) => new Date(c.from).getTime() < s.to && new Date(c.to).getTime() > s.from);
     const made = (f: number, t: number): number | null => (said.length ? said.reduce((n, c) => n + piecesWithin(c, f, t), 0) : null);
     return {
@@ -824,11 +882,21 @@ async function enteredShifts(refs: string[], from: Date, to: Date, user: AuthUse
       // How far into the shift the figure reaches. One typed at eleven says
       // nothing about the hours after eleven.
       upTo: said.length ? new Date(Math.min(s.to, Math.max(...said.map((c) => new Date(c.to).getTime())))).toISOString() : null,
+      // …and what those pieces were, dia by dia, against what their hours allow.
+      products: madeIn(held, said, s.from, s.to, breaks),
       ...(mayEnter && {
-        entries: said.map((c) => ({ id: String(c._id), pieces: c.pieces, by: c.createdBy?.name || '', mine: !!me && c.createdBy?.id === me })),
+        entries: said.map((c) => ({
+          id: String(c._id), pieces: c.pieces, by: c.createdBy?.name || '', mine: !!me && c.createdBy?.id === me,
+          from: new Date(c.from).toISOString(), to: new Date(c.to).toISOString(),
+          product: c.product && { id: c.product.diaId, name: c.product.diaName, dims: c.product.dims || '', stage: c.product.stageName, sec: c.product.processingSec },
+          // Typed while the shift was still running, up to that minute: its end is
+          // where the clock stood, not where the work did.
+          soFar: new Date(c.to).getTime() < s.to && new Date(c.createdAt).getTime() - new Date(c.to).getTime() < 10 * 60_000,
+        })),
       }),
     };
   });
+  return { shifts, stops };
 }
 
 // ── Hourly production ────────────────────────────────────────────────────────
@@ -844,10 +912,16 @@ async function enteredShifts(refs: string[], from: Date, to: Date, user: AuthUse
 // nobody has entered anything, which is not the same as none made. It is
 // answered here rather than from GET /corrections because that book needs a
 // permission most people reading the board do not have. Whoever may ENTER
-// production also gets the entries behind each figure: saving a new one has to
-// name what it takes the place of (POST /corrections `replaces`), and a person
+// production also gets the entries behind each figure: saving a shift has to name
+// the ones it takes the place of (PUT /corrections/shift `seen`), and a person
 // allowed to add but not to read the book must not be locked out of correcting
 // the number they typed an hour ago.
+//
+// Each shift carries its `products` — the dias those pieces were, against what the
+// hours typed for them allow — and beside the shifts come the `stops`: the downtime
+// typed in on pipe cutting, each with its own two times and its reason, and, for
+// whoever may enter one, its id and who typed it. With `form=1` whoever may enter
+// production also gets what the form offers (productsFor).
 export const machineHourly = asyncHandler(async (req, res) => {
   const m = await findMachine(req.params.code);
   if (!m) return fail(res, 404, 'Machine not found');
@@ -867,14 +941,18 @@ export const machineHourly = asyncHandler(async (req, res) => {
   const endD = new Date(Math.min(toD.getTime(), Date.now()));
 
   const meta = { from: fromD.toISOString(), to: endD.toISOString() };
-  const shifts = m.manual ? await enteredShifts(refs, fromD, endD, req.user as AuthUser | undefined) : null;
-  if (shifts && !(await Telemetry.exists({ machineId: { $in: refs }, timestamp: { $gte: fromD, $lte: endD } }))) {
-    return ok(res, { key: null, hours: [], manual: true, shifts }, meta);
+  const user = req.user as AuthUser | undefined;
+  const byHand = m.manual ? {
+    ...await enteredByHand(refs, fromD, endD, user),
+    ...(q.form === '1' && userCan(user, 'corrections', 'create') && { form: await productsFor(refs[0], m.name) }),
+  } : null;
+  if (byHand && !(await Telemetry.exists({ machineId: { $in: refs }, timestamp: { $gte: fromD, $lte: endD } }))) {
+    return ok(res, { key: null, hours: [], manual: true, ...byHand }, meta);
   }
   // Readings under its code in this window: a collector was fitted later, or a
   // machine of the same name was taken off earlier. Those hours are drawn like
   // anybody's, and what was typed still goes with them.
-  const typed = shifts ? { shifts } : {};
+  const typed = byHand ?? {};
 
   // Counter key from the machine's current snapshot — the timeline's choice too.
   // …or, when that snapshot carries none (a reading sent while the PLC was
@@ -1183,9 +1261,9 @@ export const deleteMachineGroup = asyncHandler(async (req, res) => {
 // forever.
 //
 // It carries no production of its own. Pieces arrive as correction-book entries
-// (POST /corrections) for a shift, which is also what makes them land on every
-// figure that already reads that book: the cards, the group totals, the
-// reports and the Excel review.
+// (POST /corrections) for a shift — and, on pipe cutting, its stops as entries of
+// their own — which is also what makes them land on every figure that already
+// reads that book: the cards, the group totals, the reports and the Excel review.
 export const createMachine = asyncHandler(async (req, res) => {
   const b = req.body as Record<string, unknown>;
   const code = String(b.code ?? '').trim();
@@ -1220,6 +1298,7 @@ export const createMachine = asyncHandler(async (req, res) => {
     invalidate('machinelabels');
   }
   invalidateProductionReads();   // the boards list it from their next look
+  invalidate('machinegroups');   // …and downtimeTakers reads its code
 
   // Optional, and deliberately not required: a machine with no group simply
   // lands on the card its code spells, exactly like every other machine.

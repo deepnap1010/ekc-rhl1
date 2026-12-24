@@ -5,7 +5,7 @@
 // or an achievement, so nothing here can go stale.
 import mongoose from 'mongoose';
 import { DiaConfig, type IDiaStage, type IMachineTime } from '../models/DiaConfig.js';
-import { cycleSecFor, noCycleMsg } from '../utils/cycleTime.js';
+import { cycleSecFor, stageFor, noCycleMsg } from '../utils/cycleTime.js';
 import { MachineAssignment } from '../models/MachineAssignment.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { ok, created, fail, asyncHandler } from '../utils/http.js';
@@ -21,7 +21,10 @@ import { ScheduledAssignment } from '../models/ScheduledAssignment.js';
 import { applyDueSchedules } from '../services/schedule.service.js';
 import { refMatch, refIn } from '../utils/machineRef.js';
 import { notifyModeOf, popupMachines, popupReaches } from '../utils/notifyFlow.js';
-import { invalidateBreaksCache } from '../utils/breaks.js';
+import { invalidateBreaksCache, loadBreaks } from '../utils/breaks.js';
+import { loadCorrections, heldTo, madeIn, type MadeOf } from '../utils/corrections.js';
+import { MachineCorrection } from '../models/MachineCorrection.js';
+import { Machine } from '../models/Machine.js';
 import type { AuthUser } from '../types/auth.js';
 import { OperatorSession } from '../models/OperatorSession.js';
 import { AppConfig } from '../models/AppConfig.js';
@@ -274,6 +277,8 @@ export const deleteDia = asyncHandler(async (req, res) => {
   const [asg, sch] = await Promise.all([
     MachineAssignment.deleteMany({ diaId: doc._id }),
     ScheduledAssignment.deleteMany({ diaId: doc._id }),
+    // Pieces typed in under it were made all the same: they stay, held to nothing.
+    MachineCorrection.updateMany({ 'product.diaId': String(doc._id) }, { $set: { product: null } }),
   ]);
   await doc.deleteOne();
   audit(req.user as ScopedUser, 'dia.delete', { type: 'dia', id: String(doc._id), label: doc.name },
@@ -733,9 +738,35 @@ export const traceDias = asyncHandler(async (req, res) => {
     // rather than 4 plus the ghosts of every dia ever removed.
     const alive = new Set((await DiaConfig.find({ _id: { $in: [...new Set(all.map((a) => a.diaId))] } })
       .select({ _id: 1 }).lean()).map((d) => String(d._id)));
-    const asgs = all.filter((a) => alive.has(String(a.diaId)));
-    if (!asgs.length) return [];
+    const set = all.filter((a) => alive.has(String(a.diaId)));
     const now = Date.now();
+    // A machine entered by hand ran what was typed with its pieces: one run for as
+    // long as the dia stays the same, counted over the hours typed (`heldMs`) —
+    // nobody knows what it did in between. A dia an admin set on it is listed only
+    // until something is typed after that.
+    const hand = (await Machine.find({ manual: true, lastReadingAt: null, ...(filter.machineRef ? { code: filter.machineRef } : {}) }).select({ code: 1 }).lean())
+      .flatMap((m) => (m.code ? [m.code] : []));
+    const till = Math.min(winTo?.getTime() ?? now, now);
+    const book = await loadCorrections(hand, winFrom ?? new Date(now - 400 * 24 * 3_600_000), new Date(till));
+    const breaks = book.size ? await loadBreaks() : [];
+    const entriesOf = (code: string) => book.get(code.toUpperCase());
+    const typed = hand.flatMap((code) => {
+      const its = set.filter((a) => a.machineRef.toUpperCase() === code.toUpperCase());
+      const runs: (MadeOf & { heldMs: number })[] = [];
+      for (const p of madeIn(heldTo(its, entriesOf(code), true), entriesOf(code), winFrom?.getTime() ?? 0, till, breaks)) {
+        const last = runs[runs.length - 1], ms = +new Date(p.to) - +new Date(p.from);
+        if (last && last.dia === p.dia && last.stage === p.stage && last.processingSec === p.processingSec) {
+          Object.assign(last, { to: p.to, pieces: last.pieces + p.pieces, target: last.target + p.target, heldMs: last.heldMs + ms });
+        } else runs.push({ ...p, heldMs: ms });
+      }
+      return runs.filter((r) => !q.dia || r.dia === q.dia.trim()).map((r) => ({
+        machineRef: code, dia: r.dia, dims: r.dims, stage: r.stage, processingSec: r.processingSec, from: new Date(r.from), to: new Date(r.to) as Date | null,
+        produced: r.pieces as number | null, assignedBy: '', truncated: false, heldMs: r.heldMs, target: r.target,
+      }));
+    });
+    const asgs = set.filter((a) => !hand.some((c) => c.toUpperCase() === a.machineRef.toUpperCase())
+      || (!a.effectiveTo && !entriesOf(a.machineRef)?.some((c) => c.pieces != null && new Date(c.to) > new Date(a.effectiveFrom))));
+    if (!asgs.length) return typed.sort((a, b) => +b.from - +a.from);
     // Counting is bounded to 92 days of telemetry (the report's own cap);
     // an older assignment still lists, flagged truncated.
     const capFrom = new Date(Math.max(
@@ -746,7 +777,7 @@ export const traceDias = asyncHandler(async (req, res) => {
     const machines = [...new Set(asgs.map((a) => a.machineRef))];
     const evBy = await productionEventsBy(machines, capFrom, null);
 
-    const out = [];
+    const out: (Omit<(typeof typed)[number], 'heldMs' | 'target'> & { heldMs?: number; target?: number })[] = [...typed];
     for (const a of asgs) {
       const s = Math.max(+new Date(a.effectiveFrom), capFrom.getTime());
       const e = Math.min(
@@ -770,7 +801,7 @@ export const traceDias = asyncHandler(async (req, res) => {
         truncated: !winFrom && +new Date(a.effectiveFrom) < capFrom.getTime(),
       });
     }
-    return out;
+    return out.sort((a, b) => +b.from - +a.from);
   });
   return ok(res, rows);
 });
@@ -821,13 +852,6 @@ export const machineDias = asyncHandler(async (req, res) => {
 // optional: without one the DIA's stage whose name matches the machine's family
 // is used (CUTTINGMACHINE05 → "Cutting"), the same rule the assign modal
 // pre-fills with. '' clears the assignment.
-const normRef = (v: string): string => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-// The plant's abbreviations — mirrored in client lib/diaStage so the assign
-// modal and this endpoint auto-pick the same stage for the same machine.
-const FAMILY_STAGE_ALIASES: Record<string, string[]> = {
-  SPG: ['SPINNING'],
-  ISB: ['INTERNALSHOTBLASTING', 'SHOTBLASTING'],
-};
 export const setMachineDia = asyncHandler(async (req, res) => {
   const ref = String(req.params.code || '').trim();
   const scope = machineScope(req.user as ScopedUser);
@@ -854,14 +878,8 @@ export const setMachineDia = asyncHandler(async (req, res) => {
   const wanted = String(body?.stage ?? '').trim();
   const stage = wanted
     ? active.find((s) => s.name.toLowerCase() === wanted.toLowerCase() || s.key === wanted)
-    // No stage named → match the machine's family stem (and its known
-    // aliases: SPG runs Spinning) against the stage names.
-    : active.find((s) => {
-      const n = normRef(s.name), stem = normRef(ref).replace(/\d+$/, '');
-      if (!n) return false;
-      return [stem, ...(FAMILY_STAGE_ALIASES[stem] ?? [])]
-        .some((cand) => cand.includes(n) || n.includes(cand));
-    }) || (active.length === 1 ? active[0] : undefined);
+    // No stage named → the one this machine does, by its code (utils/cycleTime).
+    : stageFor(active, [ref]);
   if (!stage) {
     return fail(res, 400, wanted
       ? `"${dia.name}" has no active stage "${wanted}"`

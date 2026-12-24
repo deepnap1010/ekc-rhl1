@@ -50,6 +50,33 @@ export function shiftWindowAt(shifts: ShiftTiming[], at: Date): { shift: ShiftTi
   return null;
 }
 
+/** A clock time as a moment in a shift: the first such time from when the shift
+ *  opened, so 02:00 in the night shift is the next day's. An `end` is the first one
+ *  AFTER it opened — a shift that runs round the clock ends at the minute it began.
+ *  A time the shift does not have comes back past its end, for the form to refuse;
+ *  null until it is typed. */
+export function momentInShift(win: { from: Date }, clock: string, end = false): Date | null {
+  const m = /^(\d{1,2}):(\d{2})/.exec(clock);
+  if (!m) return null;
+  const d = new Date(win.from); d.setHours(Number(m[1]), Number(m[2]), 0, 0);
+  if (end ? d <= win.from : d < win.from) d.setDate(d.getDate() + 1);
+  return d;
+}
+
+/** The hours of lines typed one under the other in a shift. A line's end may be
+ *  left alone (`to: null`): it then runs until the next line starts, or up to
+ *  `until` — the shift's end, or now while it is still on. So a change-over is typed
+ *  once, as the start of what came after it. */
+export function hoursInShift(win: { from: Date }, until: Date, lines: { from: string; to: string | null }[]): { from: Date | null; to: Date | null }[] {
+  const starts = lines.map((l) => momentInShift(win, l.from));
+  return lines.map((l, i) => {
+    const from = starts[i];
+    if (l.to !== null) return { from, to: momentInShift(win, l.to, true) };
+    const next = Math.min(until.getTime(), ...starts.filter((s) => !!s && !!from && s > from).map((s) => s!.getTime()));
+    return { from, to: new Date(next) };
+  });
+}
+
 export interface Settings {
   // 1 · Profile & Account — personal preferences (identity itself comes from auth/DB).
   // displayName / photo are LOCAL overrides; the real account in the DB is untouched.

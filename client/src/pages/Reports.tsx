@@ -28,7 +28,7 @@ import TargetsReport from '../components/TargetsReport';
 import DiaScheduleReport from '../components/DiaScheduleReport';
 import { ScheduleDiaModal } from '../components/ScheduleDia';
 import { ReportMailModal } from '../components/ReportMail';
-import { ManualShifts } from '../components/machine/ManualMachine';
+import { ManualShifts, ManualStops } from '../components/machine/ManualMachine';
 import { useAuthStore } from '../store/auth';
 import { toast } from '../store/toast';
 import type { Machine, MachineActivityRow, MetricValue } from '../types/api';
@@ -255,7 +255,22 @@ export default function Reports() {
 
         {/* ---- DOWNTIME ---- */}
         {tab === 'downtime' && (actLoading && !actData ? <Spinner /> : allByHand ? (
-          <div className="panel p-10 text-center text-steel">{NO_TIME}</div>
+          t.downtimeMs > 0 ? (
+            // The stops typed in, and nothing measured beside them: no idle and no signal lost.
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                <StatCard label="Downtime" value={fmtDuration(t.downtimeMs)} sub={`entered by hand · ${windowLabel}`} accent={DEEP_RED} icon={Clock} />
+              </div>
+              {rows.filter((r) => r.stoppedMs > 0).map((r) => fromISO && toISO && (
+                <div key={r.code} className="panel p-5">
+                  <h2 className="font-semibold text-sm mb-3">{mName(r.code)}</h2>
+                  <ManualStops code={r.code} from={fromISO} to={toISO} takes={r.takesDowntime} downMs={r.stoppedMs} className="" />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="panel p-10 text-center text-steel">{rows.some((r) => r.takesDowntime) ? 'No downtime was entered for this window.' : NO_TIME}</div>
+          )
         ) : (
           <div className="space-y-5">
             <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -402,10 +417,14 @@ function OverviewReport({ rows, t, windowLabel, machineId, from, to, allByHand, 
         {head}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <Tile label="Production" value={rows.some((r) => r.production != null) ? fmtNum(t.production) : '—'} sub="entered by hand" color={ACCENT} icon={Factory} tint="rgba(13,148,136,0.07)" />
+          {(t.downtimeMs > 0 || rows.some((r) => r.takesDowntime)) && (
+            <Tile label="Downtime" value={t.downtimeMs > 0 ? fmtDuration(t.downtimeMs) : '—'} sub={t.downtimeMs > 0 ? 'entered by hand' : 'none entered'} color={DEEP_RED} icon={Clock} tint="rgba(220,38,38,0.05)" />
+          )}
         </div>
         {machineId && from && to && (
           <AnalysisCard title="Shift timing" subtitle={`what was entered for each shift · ${windowLabel}`} icon={Clock}>
             <ManualShifts code={rows[0].code} from={from} to={to} />
+            <ManualStops code={rows[0].code} from={from} to={to} takes={rows[0].takesDowntime} downMs={rows[0].stoppedMs} />
           </AnalysisCard>
         )}
       </div>

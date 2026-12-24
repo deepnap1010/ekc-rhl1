@@ -642,7 +642,7 @@ const cell = (code: string, title: string): string => (machineRows.find((r) => r
 const TIMES = Object.values(heads).filter((x) => /^(runtime|idle|stopped|signal lost|availability|downtime|mtbf|mttr|down events)/i.test(x));
 check(cell(PC, 'Status now') === 'Manual' && cell(PC, 'Production') === '45' && TIMES.length >= 5 && TIMES.every((x) => cell(PC, x) === '') && TIMES.some((x) => cell('SPG05', x) !== ''),
   `Machines sheet: 45 pieces, and blank under ${TIMES.join(', ')}`);
-check(digest.production === without.production + 45 && digest.machines === without.machines + 1 && digest.availability === without.availability && digest.downtimeMs === without.downtimeMs
+check(digest.production === without.production + 45 && digest.machines === without.machines + 1 && digest.availability === without.availability && digest.stoppedMs === without.stoppedMs && digest.idleMs === without.idleMs
   && digest.offlineMs === without.offlineMs && digest.openNow === without.openNow && digest.downtimeEvents === without.downtimeEvents,
   `the plant's total gains its 45 pieces; availability stays ${digest.availability}, and no downtime is added`);
 const itsSection = digest.sections.find((s) => s.production === 45);
@@ -659,6 +659,310 @@ const closed = [await DowntimeEvent.findById(left._id).lean(), await MachineEven
 check(closed.every((c) => +new Date(c!.endedAt as Date) === +addedAt && c!.durationMs === 24 * HOUR)
   && !(await DowntimeEvent.exists({ machineId: PC, endedAt: null })) && !(await MachineEvent.exists({ machineId: PC, kind: 'state', endedAt: null })),
   'the stop left open by the old collector ends the day the machine was added by hand, and no new one is opened');
+
+// ── 10 · …the whole shift on one form: its stops, on pipe cutting ────────────
+// The one thing about its time a person can say: it was off from ten to eleven,
+// and why. It is typed under the pieces, on the same form and with the same Save,
+// as many stops as there were — and is downtime from then on wherever downtime is
+// shown. Still no runtime, no idle time and no availability; and no other section
+// has it.
+const { saveShift, revokeCorrection } = await import('../src/controllers/corrections.controller.js');
+const { listDowntime, downtimeSummary, downtimeReasons } = await import('../src/controllers/downtime.controller.js');
+const { reliabilityReport } = await import('../src/controllers/reports.controller.js');
+const { invalidateDowntimeAskCache } = await import('../src/utils/downtimeAsk.js');
+const { default: api } = await import('../src/routes/index.js');
+const mark = (min: number, day = 0): Date => new Date(+shiftWin.from + min * MIN - day * 24 * HOUR);
+const window10 = { from: shiftWin.from.toISOString(), to: shiftWin.to.toISOString() };
+const hourly = (user: any, a = shiftWin.from, b = shiftWin.to, code = PC): Promise<any> => call(groupsCtl.machineHourly, { user, params: { code }, query: { from: a.toISOString(), to: b.toISOString(), form: '1' } });
+/** A shift as the form opens it for whoever may enter one, `day` days before the one above… */
+const openForm = async (user: any, day = 0, code = PC): Promise<any> => {
+  const from = mark(0, day), to = new Date(+shiftWin.to - day * 24 * HOUR), h = await hourly(user, from, to, code);
+  const s = h.shifts.find((x: any) => +new Date(x.from) === +from);
+  return { machineRef: code, from: from.toISOString(), to: to.toISOString(),
+    products: s.entries.map((e: any) => ({ id: e.id, from: e.from, to: e.to, ...(e.product !== undefined && { diaId: e.product?.id ?? null }), pieces: e.pieces, sec: e.product?.sec })),
+    stops: h.stops.map((x: any) => ({ id: x.id, from: x.from, to: x.to, reason: x.reason })),
+    seen: [...s.entries, ...h.stops].map((x: any) => x.id) };
+};
+/** …changed, and saved. */
+const saveForm = async (user: any, change: (f: any) => void, day = 0, code = PC): Promise<any> => { const f = await openForm(user, day, code); change(f); return call(saveShift, { user, body: f }); };
+const line = (a: Date, b: Date, x: Record<string, unknown>): Record<string, unknown> => ({ from: a.toISOString(), to: b.toISOString(), ...x });
+const stopped = async (user: any, a: Date, b: Date, reason: unknown, day = 0): Promise<any> => {
+  await saveForm(user, (f) => f.stops.push(line(a, b, { reason })), day);
+  return MachineCorrection.findOne({ machineRef: PC, state: 'stopped', from: a, revokedAt: null }).lean();
+};
+const takeBack = (user: any, id: unknown, day = 0): Promise<any> => saveForm(user, (f) => { f.stops = f.stops.filter((x: any) => x.id !== String(id)); }, day);
+const refusedBy = (path: string, method: 'post' | 'put', user: any): Promise<string> => err(new Promise((ok2, no) => {
+  const layer = (api as any).stack.find((l: any) => l.route?.path === path && l.route.methods[method]); let code = 0;
+  layer.route.stack[0].handle({ user, method: method.toUpperCase(), params: {}, query: {}, body: {} }, { status(c: number) { code = c; return this; }, json(b: any) { no(new Error(`${code}: ${b?.error?.message}`)); } }, ok2);
+}));
+
+// Where the form asks for it: hand-made machines on pipe cutting, by code or by card.
+const OTHER = 'SPGHAND1';
+await call(groupsCtl.createMachine, { body: { code: OTHER, name: 'Spinning by hand' } });
+const flags = async (): Promise<string> => {
+  const lists = [await call(groupsCtl.listMachines, { query: { limit: '200' } }), await call(groupsCtl.machineActivity, { query: window10 })];
+  const pages = await Promise.all([PC, OTHER, 'SPG05'].map((code) => call(groupsCtl.getMachine, { params: { code } })));
+  return [...lists, pages].map((l) => [PC, OTHER, 'SPG05'].map((c) => (l.find((m: any) => m.code === c)?.takesDowntime === true ? 'yes' : 'no')).join()).join(' ');
+};
+check(await flags() === 'yes,no,no yes,no,no yes,no,no', 'the lists, the board and its page: downtime can be typed for the hand-made cutting machine, not for a hand-made spinning one or a measured one');
+const offAt = line(mark(60), mark(120), { reason: 'B/D' });
+check(/400: .*pipe cutting machines only/.test(await err(saveForm(boss, (f) => f.stops.push(offAt), 0, OTHER))), '…and the server refuses it for the spinning one');
+await saveForm(boss, (f) => f.products.push(line(shiftWin.from, shiftWin.to, { pieces: 12 })), 0, OTHER);
+check((await hourly(boss, shiftWin.from, shiftWin.to, OTHER)).shifts[0].pieces === 12, '…whose pieces the same form takes');
+await saveForm(boss, (f) => { f.products = []; }, 0, OTHER);
+const cutCard = await call(groupsCtl.saveMachineGroup, { body: { label: 'PIPE CUTTING (P/C)', machineRefs: [OTHER] } });
+check(await flags() === 'yes,yes,no yes,yes,no yes,yes,no', 'put on the pipe cutting card, it takes downtime from that moment');
+await saveForm(boss, (f) => { f.products.push(line(shiftWin.from, shiftWin.to, { pieces: 12 })); f.stops.push(offAt); }, 0, OTHER);
+await call(groupsCtl.deleteMachineGroup, { params: { id: String(cutCard._id) } });
+check(await flags() === 'yes,no,no yes,no,no yes,no,no', '…and no longer once it is off the card');
+check((await hourly(boss)).form.downtime === true && (await hourly(boss, shiftWin.from, shiftWin.to, OTHER)).form.downtime === false, 'the form is told the same');
+await saveForm(boss, (f) => { f.products[0].pieces = 13; delete f.stops; }, 0, OTHER);
+let spun = await hourly(boss, shiftWin.from, shiftWin.to, OTHER);
+check(spun.shifts[0].pieces === 13 && spun.stops.length === 1, 'a form that no longer asks for downtime leaves the stop on record alone');
+await MachineCorrection.updateMany({ machineRef: OTHER }, { $set: { revokedAt: new Date() } });
+
+// What has to be said.
+check(/400: Downtime 1: say why/.test(await err(stopped(ravi, mark(60), mark(120), '  '))), 'a stop with no reason is refused');
+check(/400: Downtime 1: the end has to come after/.test(await err(stopped(ravi, mark(120), mark(60), 'B/D'))) && /400: Downtime 1: .* is outside the shift/.test(await err(stopped(ravi, mark(60), new Date(+shiftWin.to + 30 * MIN), 'B/D')))
+  && /400: Downtime 1: type from when/.test(await err(saveForm(ravi, (f) => f.stops.push({ reason: 'B/D' })))), 'it ends after it starts, inside the shift');
+const running = { machineRef: PC, from: new Date(now - HOUR).toISOString(), to: new Date(now + 5 * HOUR).toISOString(), products: [], stops: [line(new Date(now - 30 * MIN), new Date(now + HOUR), { reason: 'B/D' })], seen: (await MachineCorrection.find({ machineRef: PC }).lean()).map((c) => String(c._id)) };
+check(/400: Downtime 1: .* has not come yet/.test(await err(call(saveShift, { user: ravi, body: running }))), 'and not in the hours still to come');
+check(/403/.test(await refusedBy('/corrections/shift', 'put', viewer)) && /403/.test(await refusedBy('/corrections/:id/revoke', 'post', ravi)), 'who may only look cannot save a shift; withdrawing an entry in the book still takes its own right');
+check(/400: SPG05 counts its own pieces/.test(await err(call(saveShift, { user: boss, body: { ...running, machineRef: 'SPG05', stops: [] } }))), 'a machine with a collector has no such form');
+
+// An hour and the half hour after it, inside the shift whose 45 pieces are typed.
+const { book: calmBook, digest: calm } = await book();
+const filled = await MachineCorrection.findOne({ machineRef: PC, pieces: 45, revokedAt: null }).lean();
+const breakdown = await stopped(ravi, mark(180), mark(240), 'b/d');
+const noPower = await stopped(sunil, mark(240), mark(270), 'No Power');
+check(breakdown.downtimeReason === 'B/D' && breakdown.pieces === null && breakdown.time === null && breakdown.createdBy.name === 'Ravi', 'filed under the list\'s own spelling: "b/d" is B/D');
+check(!!filled && !(await MachineCorrection.findById(filled._id).lean())?.revokedAt, 'the supervisor\'s 45 pieces, sent back as they were, are not touched by an operator adding a stop');
+const twice = await err(stopped(sunil, mark(210), mark(300), 'No Opr'));
+check(/400: Two stops cannot both be/.test(twice), `the same minutes twice are refused (${twice})`);
+hand = await rowOf();
+const an = (r: any): string => `${r.production} pcs · stopped ${r.stoppedMs / MIN} min · running ${r.runningMs} idle ${r.idleMs} offline ${r.offlineMs} · ${r.status}`;
+check(an(hand) === '45 pcs · stopped 90 min · running 0 idle 0 offline 0 · manual', `the row: ${an(hand)}`);
+await saveForm(boss, (f) => { f.products[0].pieces = 46; });
+check((await rowOf()).stoppedMs === 90 * MIN && (await shiftOf(boss)).pieces === 46, 'the shift\'s pieces are entered again beside the stops, and the stops stay');
+await enter(boss, 45, { replaces: (await shiftOf(boss)).entries.map((x: any) => x.id) });
+check((await rowOf()).stoppedMs === 90 * MIN && (await shiftOf(boss)).pieces === 45, '…and so they do when a page opened before this form existed saves its one figure');
+const inside = await rowOf(mark(210), mark(255));
+check(inside.stoppedMs === 45 * MIN, `a window over part of them takes that part: ${inside.stoppedMs / MIN} of the 90 minutes`);
+
+// Read back beside the shift.
+let said = (await hourly(ravi)).stops;
+check(said.length === 2 && said[0].reason === 'B/D' && said[0].ms === HOUR && said[0].mine === true && said[0].by === 'Ravi' && said[1].reason === 'No Power' && said[1].mine === false && said[1].by === 'Sunil', 'the machine\'s own answer lists both: when, how long, why, who');
+const lookedAt = (await hourly(viewer)).stops;
+check(lookedAt.length === 2 && lookedAt.every((x: any) => !('id' in x) && !('by' in x)), 'who may only look sees the stops, not who typed them');
+check((await hourly(ravi, mark(210), mark(255))).stops.map((x: any) => x.ms / MIN).join() === '30,15', '…each with the part inside the window asked for');
+
+// Excel.
+const { book: stopBook, digest: sd } = await book();
+const col = (rows: Record<string, string>[], key: string, title: string): string => { const h = rows.find((r) => Object.values(r).includes(key)) || {}; return Object.keys(h).find((k) => h[k] === title) || ''; };
+const mRows = sheetRows(stopBook, 'Machines'), mOf = (title: string): string => (mRows.find((r) => r.B === PC) || {})[col(mRows, 'Code', title)] || '';
+const minutes = (days: string): number => Math.round(Number(days) * 24 * 60);
+check(minutes(mOf('Stopped')) === 90 && mOf('Downtime events') === '2' && ['Runtime', 'Idle', 'Signal lost', 'Availability', 'MTBF', 'MTTR'].every((t) => mOf(t) === ''), 'Machines sheet: 1 h 30 stopped in 2 events — runtime, idle, availability still blank');
+const dl = sheetRows(stopBook, 'DAILY LOG'), dRow = dl.find((r) => r.B === 'PC09') || {};
+const dCol = (t: string): string => dRow[col(dl, 'M/C SECTION', t)] ?? '?';
+check(dCol('B/D') === '1' && dCol('No Power') === '0.5' && dCol('No Opr') === '' && Object.entries(dl.find((r) => Object.values(r).includes('M/C SECTION')) || {}).some(([k, t]) => /DELAY/.test(t) && dRow[k] === '1.5'),
+  `the plant's page: 1 h under B/D, 0.5 under No Power, blank under the rest, 1.5 h of delay (${dCol('B/D')} / ${dCol('No Power')} / "${dCol('No Opr')}")`);
+const evs = sheetRows(stopBook, 'Downtime events').filter((r) => r.A === 'PC09');
+check(evs.length === 2 && evs.every((r) => Object.values(r).includes('by hand')) && Object.values(evs[0]).includes('B/D') && Object.values(evs[0]).includes('Ravi'), 'Downtime events lists both, "by hand", with who gave the reason');
+const bdRow = (b: Buffer): number => Number((sheetRows(b, 'Downtime by reason').find((r) => r.A === 'B/D') || {}).C || 0);
+check(bdRow(stopBook) === bdRow(calmBook) + 1, 'Downtime by reason: B/D has gained the hour');
+check(!sheetRows(stopBook, 'Reliability').some((r) => r.A === 'PC09'), 'Reliability leaves it out: no runtime, so no availability to rank');
+check(sd.stoppedMs === calm.stoppedMs + 90 * MIN && sd.idleMs === calm.idleMs && sd.runningMs === calm.runningMs && sd.downtimeEvents === calm.downtimeEvents + 2 && sd.production === calm.production && sd.availability === calm.availability && sd.offlineMs === calm.offlineMs && sd.openNow === calm.openNow,
+  `the plant's downtime gains exactly 1 h 30; pieces and availability (${sd.availability}) do not move`);
+// …and the email.
+const cutSection = sd.sections.find((x) => x.name === itsSection?.name);
+check(cutSection?.byHand === true && cutSection.downtimeHours === 1.5 && cutSection.availability === null && sd.sections.filter((x) => x.byHand).length === 2, `its section: ${cutSection?.downtimeHours} h, no availability`);
+relay.got.length = 0;
+await ReportSchedule.updateOne({ _id: s1._id }, { $set: { enabled: true, nextRunAt: new Date(due) } });
+await svc.runDueReportMails();
+const [asText, asHtml] = ['text\\/plain', 'text\\/html'].map((t) => (relay.got[0] ? bytes(leaves(relay.got[0].data).find((p) => new RegExp(t, 'i').test(p.headers)) as Leaf).toString() : ''));
+const itsLine = asText.split('\n').find((l) => l.startsWith(`${cutSection?.name}:`)) || '';
+check(/45 pcs .*entered by hand · downtime 1\.5 h/.test(itsLine) && !/availability/.test(itsLine) && asHtml.split('<tr').some((r) => r.includes(String(cutSection?.name)) && /by hand/.test(r) && /1\.5 h/.test(r)), `the email: "${itsLine.trim()}"`);
+
+// A day with a stop and no pieces typed yet: hours, and a blank — not a 0.
+const early = await stopped(ravi, mark(60, 1), mark(90, 1), 'waiting for pipe', 1);
+const lone = await buildWorkbook({ from: mark(0, 1), to: new Date(+shiftWin.to - 24 * HOUR), machines: [PC], user: { isSuperAdmin: true, name: 'Admin' } });
+const loneDay = sheetRows(lone.book, 'DAILY LOG').find((r) => r.B === 'PC09') || {}, loneHead = sheetRows(lone.book, 'DAILY LOG');
+check(loneDay[col(loneHead, 'M/C SECTION', 'Other (typed)')] === '0.5' && loneDay[col(loneHead, 'M/C SECTION', 'TOTAL')] === '' && lone.digest.sections[0].production === null && lone.digest.sections[0].downtimeHours === 0.5,
+  'a stop on a day nobody typed pieces for: its half hour is there (typed words, so under "Other (typed)"), and the pieces are blank, not 0');
+const loneMail = svc.composeEmail(s1 as any, { ...shiftWin, from: mark(0, 1), to: new Date(+shiftWin.to - 24 * HOUR) }, lone.digest, { file: 'x.xlsx', attached: true, tooBig: false, sentAt: due, shifts: SHIFTS });
+check(/nothing entered .*downtime 0\.5 h/.test(loneMail.text) && !/no counter/.test(loneMail.text + loneMail.html), '…and the email says "nothing entered" beside the downtime');
+// Nothing but hand-entered machines in it: no 0:00 of runtime on the cover, in the total, in the book of entries or in the email.
+const cover = sheetRows(lone.book, 'Summary'), coverOf = (k: string): string => (cover.find((r) => r.A === k) || { B: '?' }).B ?? '';
+const coverTotal = cover.find((r) => r.A === 'TOTAL') || {}, totalOf = (t: string): string => coverTotal[col(cover, 'SECTION', t)] ?? '';
+check(['Runtime', 'Idle', 'Signal lost (no data — not downtime)', 'Availability (runtime ÷ window)'].every((k) => coverOf(k) === '') && minutes(coverOf('Downtime (entered by hand)')) === 30
+  && ['RUNTIME', 'IDLE', 'SIGNAL LOST', 'AVAILABILITY'].every((t) => totalOf(t) === '') && minutes(totalOf('STOPPED')) === 30, 'a report on it alone: runtime, idle and availability are blank on the cover and in the total, the half hour of downtime is there');
+check(/^Downtime: 30m \(entered by hand\)$/m.test(loneMail.text) && !/runtime|idle|availability/i.test(loneMail.text) && !/runtime|idle /i.test(loneMail.html), '…and its email speaks of no runtime or idle time');
+const entries = sheetRows(stopBook, 'Corrections'), entry = entries.find((r) => Object.values(r).includes('B/D')) || {};
+check(minutes(entry[col(entries, 'Why corrected', 'Stopped')]) === 60 && ['Running', 'Idle', 'Unaccounted'].every((t) => (entry[col(entries, 'Why corrected', t)] ?? '') === ''), 'the book lists the stop as its hour of downtime, with no running or idle time beside it');
+
+// The Downtime page: with the recorded stops, once each, and gone when withdrawn.
+const everything = await call(listDowntime, { query: { limit: '100' } });
+const mine = everything.filter((x: any) => x.reasonSource === 'hand');
+check(mine.length === 3 && mine.every((x: any) => x.machineId === PC && x.type === 'stopped' && x.acknowledged === true && x.endedAt && x.durationMs > 0) && everything.length > 3
+  && everything.every((x: any, i: number) => !i || +new Date(everything[i - 1].startedAt) >= +new Date(x.startedAt)), `the list: ${mine.length} typed among ${everything.length}, newest first`);
+const paged: string[] = [];
+for (let p = 1; p <= Math.ceil(everything.length / 2) + 1; p += 1) paged.push(...(await call(listDowntime, { query: { limit: '2', page: String(p) } })).map((x: any) => String(x._id)));
+check(paged.length === everything.length && new Set(paged).size === paged.length && everything.every((x: any) => paged.includes(String(x._id))), 'two to a page: every stop once, none lost between pages');
+const count = async (q: Record<string, string>): Promise<number> => (await call(listDowntime, { query: { limit: '100', ...q } })).filter((x: any) => x.reasonSource === 'hand').length;
+check(await count({ machineId: PC }) === 3 && await count({ machineId: 'SPG05' }) === 0 && await count({ type: 'stopped' }) === 3 && await count({ type: 'idle' }) === 0 && await count({ status: 'open' }) === 0 && await count({ acknowledged: 'false' }) === 0
+  && await count(window10) === 2, 'the page\'s filters apply to them; none waits to be reviewed');
+const scoped = { _id: 'op9', name: 'Op', assignedMachines: ['SPG05'], role: { name: 'Operator', permissions: { downtime: ['view'] } } };
+check(!(await call(listDowntime, { query: { limit: '100' }, user: scoped })).some((x: any) => x.reasonSource === 'hand'), 'somebody assigned to other machines does not see them');
+const reasonsNow = await call(downtimeReasons, { query: { ...window10, machineId: PC, tz: '330' } });
+check(reasonsNow.totalMs === 90 * MIN && reasonsNow.byReason.find((r: any) => r.reason === 'B/D')?.totalMs === HOUR && reasonsNow.byReason.find((r: any) => r.reason === 'No Power')?.totalMs === 30 * MIN, 'Downtime by reason, on the page: 1 h B/D, 30 min No Power');
+const summary0 = await call(downtimeSummary, { query: {} }), summaryPc = await call(downtimeSummary, { query: { ...window10, machineId: PC } });
+check(summaryPc.totalMs === 90 * MIN && summaryPc.totalEvents === 2 && summaryPc.unacknowledged === 0 && summary0.totalEvents === everything.length, `and its cards: ${summaryPc.totalEvents} stops, and ${summary0.totalEvents} of all the plant's, the same as the list`);
+check(!(await call(reliabilityReport, { query: window10 })).machines?.some((m: any) => m.machineId === PC || m.code === PC), 'the reliability table leaves it out');
+
+// Taking one back: its line is taken off the form.
+check(/403: Ravi entered the stop from/.test(await err(takeBack(sunil, breakdown._id))) && !(await MachineCorrection.findById(breakdown._id).lean())?.revokedAt, 'another operator cannot take back Ravi\'s stop');
+await takeBack(ravi, breakdown._id); await takeBack(boss, noPower._id); await takeBack(ravi, early._id, 1);
+said = (await hourly(ravi)).stops;
+check(said.length === 0 && (await rowOf()).stoppedMs === 0 && await count({}) === 0 && (await rowOf()).production === 45, 'taken back — his own by Ravi, Sunil\'s by the supervisor — they are gone from every screen, and the 45 pieces stay');
+check((await MachineCorrection.countDocuments({ machineRef: PC, state: 'stopped' })) === 3, '…and stay in the book, marked');
+
+// The admin decides whether a reason may be typed.
+const ask0 = (await AppConfig.findOne({ key: 'global' }).lean())?.downtimeAsk;
+await AppConfig.updateOne({ key: 'global' }, { $set: { downtimeAsk: { enabled: true, askAfterMin: 10, timeoutSec: 0, askIdle: true, askStopped: true, allowCustom: false, reasons: [{ label: 'No Plan', types: ['idle'] }] } } });
+invalidateDowntimeAskCache();
+check(/400: Downtime 1: pick one/.test(await err(stopped(ravi, mark(60), mark(70), 'something else'))), 'with typed reasons switched off, only the list is taken');
+const idleWord = await stopped(ravi, mark(60), mark(70), 'No Plan');
+check(idleWord.downtimeReason === 'No Plan', '…all of it: the words kept for idle time serve a stop as well');
+await AppConfig.updateOne({ key: 'global' }, { $set: { 'downtimeAsk.reasons': [{ label: 'No Crane', types: ['stopped'] }] } });
+invalidateDowntimeAskCache();
+const crane = await stopped(ravi, mark(70), mark(80), 'No Crane');
+check((await hourly(ravi)).stops.map((x: any) => x.reason).join() === 'No Plan,No Crane', 'a reason taken off the list since stays on the stop that has it, and does not stand in the way of the next one');
+await takeBack(ravi, idleWord._id); await takeBack(ravi, crane._id);
+await AppConfig.updateOne({ key: 'global' }, ask0 ? { $set: { downtimeAsk: ask0 } } : { $unset: { downtimeAsk: 1 } });
+invalidateDowntimeAskCache();
+
+// ── 11 · …and what it made: product, hours, quantity ─────────────────────────
+// A shift is not one product: a dia runs three hours, it is changed over, another
+// runs the rest. So each has its own hours and its own count, and the cycle time —
+// how many there should have been — follows from the dia picked. The target is for
+// the hours typed and no others: nobody says what the machine did in the rest.
+const { DiaConfig } = await import('../src/models/DiaConfig.js');
+const { MachineAssignment } = await import('../src/models/MachineAssignment.js');
+const { computeTargets } = await import('../src/services/targets.service.js');
+const { traceDias, deleteDia, setMachineDia } = await import('../src/controllers/production.controller.js');
+const { invalidateBreaksCache } = await import('../src/utils/breaks.js');
+const { invalidateProductionReads } = await import('../src/utils/prodclass.js');
+const hhmm = (d: Date): string => new Date(+d + 330 * MIN).toISOString().slice(11, 16);
+await AppConfig.updateOne({ key: 'global' }, { $set: { breaks: [{ name: 'Tea', start: hhmm(mark(240)), end: hhmm(mark(270)) }] } });
+invalidateBreaksCache();
+const stage = (key: string, name: string, processingSec: number, own?: number): any => ({ key, name, seq: 1, processingSec, active: true, ...(own && { machineTimes: [{ machineRef: PC, processingSec: own }] }) });
+const [d232, d273, , dOld] = await DiaConfig.create([
+  { name: '232 mm', dims: '232 x 6', stages: [stage('spinning', 'Spinning', 300), stage('cutting', 'Cutting', 420)] },
+  { name: '273 mm', dims: '273 x 7', stages: [stage('cutting', 'Cutting', 600, 540), stage('spinning', 'Spinning', 330)] },
+  { name: '316 mm', dims: '', stages: [stage('cutting', 'Cutting', 0), stage('spinning', 'Spinning', 400)] },
+  { name: '100 mm', dims: '', active: false, stages: [stage('cutting', 'Cutting', 60)] },
+]);
+const [A, B] = [String(d232._id), String(d273._id)];
+
+// What the form offers.
+let offer = (await hourly(ravi, mark(0, 1), mark(480, 1))).form;
+check(offer.dias.map((d: any) => `${d.name} ${d.stage} ${d.sec}`).join() === '232 mm Cutting 420,273 mm Cutting 540' && offer.untimed.join() === '316 mm' && offer.suggest === null,
+  'the products it can make, each at its own cycle time — and which dia has none for it yet');
+check(!('form' in await hourly(viewer)) && ravi.role.permissions.dia === undefined, 'offered to whoever may enter production, with no right over the dias themselves — and to nobody else');
+
+// 232 mm for five hours, 273 mm for three, two hours without power: one Save.
+await saveForm(ravi, (f) => {
+  f.products.push(line(mark(0, 1), mark(300, 1), { diaId: A, pieces: 34, sec: 420 }), line(mark(300, 1), mark(480, 1), { diaId: B, pieces: 15, sec: 540 }));
+  f.stops.push(line(mark(60, 1), mark(180, 1), { reason: 'No Power' }));
+}, 1);
+const yesterday = { from: mark(0, 1), to: mark(480, 1) };
+const day1 = (await hourly(viewer, yesterday.from, yesterday.to));
+const lineOf = (p: any): string => `${p.dia} ${p.pieces}/${p.target.toFixed(2)}`;
+check(day1.shifts[0].pieces === 49 && day1.shifts[0].products.map(lineOf).join() === `232 mm 34/${(4.5 * 3600 / 420).toFixed(2)},273 mm 15/20.00` && day1.stops.length === 1,
+  `the shift: ${day1.shifts[0].pieces} pcs — ${day1.shifts[0].products.map(lineOf).join(', ')} — the tea break out of the first, and its stop`);
+let typedRow = await rowOf(yesterday.from, yesterday.to);
+check(typedRow.production === 49 && typedRow.products.map(lineOf).join() === day1.shifts[0].products.map(lineOf).join() && typedRow.stoppedMs === 2 * HOUR && typedRow.status === 'manual', 'the dashboard\'s row says the same');
+const targetOf = async (a: Date, b: Date, basis?: 'window'): Promise<string> => { const t = (await computeTargets(a, b, [PC], basis)).rows; return `${t.reduce((n, x) => n + x.actual, 0)}/${t.reduce((n, x) => n + x.target, 0).toFixed(2)}`; };
+const both = (4.5 * 3600 / 420 + 20).toFixed(2);
+check(await targetOf(yesterday.from, yesterday.to) === `49/${both}` && await targetOf(yesterday.from, yesterday.to, 'window') === `49/${both}`, `and so does the engine behind the reports: 49 of ${both}`);
+check(await targetOf(mark(480, 1), mark(960, 1)) === '0/0.00', 'the shift after it, which nobody typed in, has no target to fall short of');
+
+// Excel and the email, for that shift.
+const both1 = await buildWorkbook({ from: yesterday.from, to: yesterday.to, machines: [PC], user: { isSuperAdmin: true, name: 'Admin' } });
+const m1 = sheetRows(both1.book, 'Machines'), of1 = (t: string): string => (m1.find((r) => r.B === PC) || {})[col(m1, 'Code', t)] || '';
+check(of1('Current dia') === '232 mm, 273 mm' && of1('Stage') === 'Cutting' && of1('Cycle (s)') === '' && of1('Production') === '49' && of1('Target') === String(Math.round(Number(both))) && Math.abs(Number(of1('Achievement')) - 49 / Number(both)) < 0.001 && of1('Availability') === '',
+  `Machines sheet: ${of1('Current dia')} · ${of1('Production')} of ${of1('Target')} · ${Math.round(Number(of1('Achievement')) * 100)} %`);
+const size = sheetRows(both1.book, 'BY DIA (size)');
+check(['232 mm', '273 mm'].map((n) => Object.values(size.find((r) => r.A === n) || {}).slice(2, 4).join('/')).join() === `34/${Math.round(4.5 * 3600 / 420)},15/20`, 'BY DIA: each size with its own pieces and target');
+const ent = sheetRows(both1.book, 'Corrections'), entOf = (n: string): string => (ent.find((r) => r[col(ent, 'Why corrected', 'Pieces made')] === n) || {})[col(ent, 'Why corrected', 'Dia')] || '';
+check(entOf('34') === '232 mm' && entOf('15') === '273 mm', 'and the book of entries names the dia of each');
+const sec1 = both1.digest.sections[0];
+const mail1 = svc.composeEmail(s1 as any, { ...shiftWin, ...yesterday }, both1.digest, { file: 'x.xlsx', attached: true, tooBig: false, sentAt: due, shifts: SHIFTS });
+const mailLine = mail1.text.split('\n').find((l) => l.startsWith(`${sec1.name}:`)) || '';
+check(sec1.production === 49 && Math.round(sec1.target || 0) === Math.round(Number(both)) && Math.round((sec1.achievement || 0) * 100) === Math.round(4900 / Number(both)) && sec1.downtimeHours === 2 && /49 pcs .*downtime 2 h/.test(mailLine), `the email: "${mailLine.trim()}"`);
+
+// Putting a figure right.
+const before2 = await openForm(ravi, 1);
+await DiaConfig.updateOne({ _id: d232._id, 'stages.key': 'cutting' }, { $set: { 'stages.$.processingSec': 400 } });
+const fixed = await saveForm(ravi, (f) => { f.products[0].pieces = 36; }, 1);
+const after2 = await openForm(ravi, 1);
+check(fixed.added === 1 && fixed.withdrawn === 1 && after2.products[0].pieces === 36 && after2.products[0].sec === 420 && after2.products[1].id === before2.products[1].id && after2.stops[0].id === before2.stops[0].id,
+  'one count corrected: that line is written again, at the cycle time it was made to though Settings has changed since — the other line and the stop are not touched');
+await saveForm(ravi, (f) => { f.products[0].sec = 400; }, 1);
+check((await openForm(ravi, 1)).products[0].sec === 400, '…and at the new one when that is asked for');
+check((await saveForm(ravi, () => {}, 1)).added === 0, 'saving a shift nobody changed writes nothing');
+const stale = await openForm(sunil, 1);
+await saveForm(ravi, (f) => { f.products[0].pieces = 35; }, 1);
+stale.stops.push(line(mark(200, 1), mark(210, 1), { reason: 'B/D' }));
+check(/409: Somebody else changed this shift/.test(await err(call(saveShift, { user: sunil, body: stale }))), 'a form opened before somebody else saved is refused — it would put the old figure back');
+const gone = await openForm(ravi, 1);
+await call(revokeCorrection, { user: boss, params: { id: gone.products[1].id }, body: { reason: 'wrong machine' } });
+gone.stops.push(line(mark(200, 1), mark(210, 1), { reason: 'B/D' }));
+check(/409: Somebody else changed this shift/.test(await err(call(saveShift, { user: ravi, body: gone }))), '…and so is one opened before a line was withdrawn: it would write that line again');
+await saveForm(ravi, (f) => f.products.push(line(mark(300, 1), mark(480, 1), { diaId: B, pieces: 15, sec: 540 })), 1);
+check(/403: Ravi entered 35 pieces from/.test(await err(saveForm(sunil, (f) => { f.products[0].pieces = 1; }, 1))) && /403: Ravi/.test(await err(saveForm(sunil, (f) => f.products.pop(), 1))) && (await openForm(ravi, 1)).products.length === 2, 'Sunil cannot change or drop Ravi\'s lines');
+await saveForm(sunil, (f) => f.stops.push(line(mark(200, 1), mark(210, 1), { reason: 'B/D' })), 1);
+check((await rowOf(yesterday.from, yesterday.to)).stoppedMs === 130 * MIN, '…and can add his own beside them');
+
+// What is refused, and that a refusal writes nothing.
+const no = (change: (f: any) => void): Promise<string> => err(saveForm(ravi, change, 2));
+const good = line(mark(0, 2), mark(60, 2), { diaId: A, pieces: 5 });
+check(/400: Product 2: the quantity is a whole number/.test(await no((f) => f.products.push(good, line(mark(60, 2), mark(120, 2), { diaId: B })))) && /whole number/.test(await no((f) => f.products.push({ ...good, pieces: 2.5 }))) && /whole number/.test(await no((f) => f.products.push({ ...good, pieces: -1 }))),
+  'a quantity is a whole number, and there has to be one');
+check(/400: Product 1: 700 pieces .* faster than any machine/.test(await no((f) => f.products.push({ ...good, pieces: 700 }))) && /400: Two products cannot both be/.test(await no((f) => f.products.push(good, { ...good, diaId: B }))), 'nor more than a machine can make, nor two products at once');
+check(/400: "100 mm" is no longer in use/.test(await no((f) => f.products.push({ ...good, diaId: String(dOld._id) }))) && /400: Product 1: pick it from the list/.test(await no((f) => f.products.push({ ...good, diaId: 'abc' }))), 'nor a retired dia');
+const no316 = String((await DiaConfig.findOne({ name: '316 mm' }).lean())!._id);
+check(/400: "316 mm" has no cycle time for/.test(await no((f) => f.products.push({ ...good, diaId: no316 }))), 'nor one with no cycle time for this machine — with where to set it');
+check(/400: At most 25 products/.test(await no((f) => f.products.push(...Array.from({ length: 26 }, () => good)))) && /400: Product 1: type from when/.test(await no((f) => f.products.push(null))), 'nor more lines than a shift holds — said, not cut short — nor an empty one');
+check((await openForm(ravi, 2)).products.length === 0 && (await rowOf(mark(0, 2), mark(480, 2))).production === null, '…and none of those left anything behind');
+
+// Part of a shift: the hours typed, and no more.
+await saveForm(ravi, (f) => f.products.push(line(mark(0, 2), mark(210, 2), { diaId: A, pieces: 30 })), 2);
+check(await targetOf(mark(0, 2), mark(480, 2)) === `30/${(3.5 * 3600 / 400).toFixed(2)}`, 'three and a half hours typed: a target for three and a half hours');
+offer = (await hourly(ravi, mark(0, 3), mark(480, 3))).form;
+check(offer.suggest === A, 'the next shift opens on the dia typed last');
+
+// The dia set on the machine: for what was typed without one, and as the first suggestion after it is set.
+await call(setMachineDia, { params: { code: PC }, body: { dia: '273 mm' } });
+await MachineAssignment.updateOne({ machineRef: PC }, { $set: { effectiveFrom: mark(0, 6) } });
+await MachineCorrection.create({ machineRef: PC, from: mark(0, 3), to: mark(480, 3), time: null, state: null, pieces: 25, reason: 'typed before products were asked for', createdBy: { id: 'op1', name: 'Ravi' }, createdAt: new Date(), revokedAt: null, revokedBy: null, revokeReason: '' });
+invalidateProductionReads();
+check((await MachineAssignment.findOne({ machineRef: PC }).lean())?.snapshot.processingSec === 540 && await targetOf(mark(0, 3), mark(480, 3)) === '25/50.00', 'pieces typed without a dia are held to the one set on the machine');
+check(await targetOf(mark(0, 2), mark(480, 2)) === `30/${(3.5 * 3600 / 400).toFixed(2)}` && await targetOf(mark(0, 4), mark(480, 4)) === '0/0.00', '…which changes nothing for the ones that name theirs, and sets no target for a shift nobody typed in');
+await saveForm(ravi, (f) => { f.products[0].pieces = 24; }, 3);
+check(await targetOf(mark(0, 3), mark(480, 3)) === '24/50.00', '…still, when only the count is put right');
+await saveForm(ravi, (f) => { f.products[0].diaId = null; }, 3);
+check((await rowOf(mark(0, 3), mark(480, 3))).production === 24 && await targetOf(mark(0, 3), mark(480, 3)) === '0/0.00', 'said to be none of the listed ones, the pieces count and have no target');
+
+// The dia's own history. (The last shift's 45 pieces name no dia: the one set on the machine.)
+const ran = (await call(traceDias, { query: { machineRef: PC } })).map((x: any) => `${x.dia} ${x.produced} ${x.heldMs / HOUR}h`);
+check(ran.join() === '273 mm 60 11h,232 mm 65 8.5h', `one run for as long as the dia stayed the same, newest first, over the hours typed: ${ran.join(' · ')}`);
+await call(deleteDia, { params: { id: String(d273._id) } }).then(() => check(false, 'a dia in use has to be retired first'), () => undefined);
+await DiaConfig.updateOne({ _id: d273._id }, { $set: { active: false } });
+await call(deleteDia, { params: { id: String(d273._id) } });
+invalidateProductionReads();
+typedRow = await rowOf(yesterday.from, yesterday.to);
+check(typedRow.production === 50 && typedRow.products.length === 1 && typedRow.products[0].dia === '232 mm', 'a deleted dia takes its target along; the pieces were made all the same');
 
 // A collector is fitted at last: from then on it is measured like any other,
 // and the shifts from before it are still what was typed.

@@ -74,10 +74,11 @@ export default function MachineDetail() {
   const id = machine.machineId || machine.id || code;
   const lastSeenAt = live?.lastReadingAt || machine.lastSeenAt || machine.lastReadingAt;
   // Registered by hand and never heard from: it has pieces and a shift, and
-  // nothing a collector would have told us. No change log, no downtime, no
-  // parameters — an empty History tab reads as a fault, not as "nobody measures it".
+  // nothing a collector would have told us. No change log, no parameters, and
+  // no downtime unless that is typed in too — an empty History tab reads as a
+  // fault, not as "nobody measures it".
   const byHand = !!machine.manual && !machine.lastReadingAt && !live?.lastReadingAt;
-  const shownTabs = byHand ? tabs.filter((t) => t.key !== 'history' && t.key !== 'downtime') : tabs;
+  const shownTabs = byHand ? tabs.filter((t) => t.key !== 'history' && (t.key !== 'downtime' || machine.takesDowntime)) : tabs;
   const shown = shownTabs.some((t) => t.key === tab) ? tab : 'overview';
   // Same rule as the cards: 10+ min of silence shows Signal Lost, not a stale status.
   const status = byHand ? 'manual' : effectiveStatus({

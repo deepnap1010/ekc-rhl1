@@ -17,15 +17,17 @@ import { useAppConfig } from '../hooks/useAppConfig';
 import { resolveRange, shiftDayOn } from '../store/filters';
 import { shiftWindowOn } from '../lib/settings';
 import { fmtNum, fmtTime, fmtDuration } from '../lib/format';
-import { targetUnits, secToMinPerPc } from '../lib/targets';
+import { targetUnits, pctOfTarget, secToMinPerPc } from '../lib/targets';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 import type { DiaTraceRow } from '../types/api';
 
 const TEAL = '#0D9488', AMBER = '#D97706', RED = '#DC2626', SLATE = '#94A3B8';
 
-/** produced vs what the frozen rate allows over the run's gross span. */
+/** produced vs what the frozen rate allows over the run's gross span — or, for a
+ *  run entered by hand, over the hours that were entered. */
 export function attainOf(r: DiaTraceRow): number | null {
   if (r.produced == null) return null;
+  if (r.target != null) return pctOfTarget(r.produced, r.target);
   const end = r.to ? +new Date(r.to) : Date.now();
   const ms = end - +new Date(r.from);
   if (ms < 5 * 60_000) return null;              // too young to judge
@@ -45,8 +47,8 @@ export function TraceRun({ r, showMachine = true, showDia = false, win }: {
   const now = Date.now();
   const end = Math.min(r.to ? +new Date(r.to) : now, win ? Math.min(win.to, now) : now);
   const start = Math.max(+new Date(r.from), win ? win.from : -Infinity);
-  const durMs = Math.max(0, end - start);
-  const p = win
+  const durMs = r.heldMs ?? Math.max(0, end - start);
+  const p = win && r.target == null
     ? (r.produced != null && durMs >= 5 * 60_000 && targetUnits(r.processingSec, durMs) > 0
       ? Math.round((r.produced / targetUnits(r.processingSec, durMs)) * 100) : null)
     : attainOf(r);
@@ -76,7 +78,7 @@ export function TraceRun({ r, showMachine = true, showDia = false, win }: {
       </div>
       <div className="flex items-baseline gap-2 flex-wrap mt-0.5 text-[11px] text-steel">
         <span className="data">{fmtTime(r.from)} → {r.to ? fmtTime(r.to) : 'now'}</span>
-        <span>· {fmtDuration(durMs)}{win ? ' in this window' : ''}</span>
+        <span>· {fmtDuration(durMs)}{r.heldMs != null ? ' entered by hand' : ''}{win ? ' in this window' : ''}</span>
         {r.assignedBy && <span>· set by {r.assignedBy}</span>}
         {r.truncated && <span className="text-idle">· counted from the last 92 days only</span>}
         {r.produced == null && <span>· this machine publishes no counter</span>}

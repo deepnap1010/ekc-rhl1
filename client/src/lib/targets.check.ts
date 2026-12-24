@@ -1,5 +1,5 @@
 // client/src/lib/targets.check.ts — run: npx tsx client/src/lib/targets.check.ts
-import { assignedMs, netAssignedMs, windowNetMs, breakOverlapMs, targetUnits, achievementPct, fmtTarget, fmtRate, wholeDiff, fmtProcessing, hourlyRate, minPerPcToSec, secToMinPerPc, fmtMinPerPc } from './targets.js';
+import { assignedMs, netAssignedMs, windowNetMs, breakOverlapMs, targetUnits, achievementPct, pctOfTarget, typedScore, fmtTarget, fmtRate, wholeDiff, fmtProcessing, hourlyRate, minPerPcToSec, secToMinPerPc, fmtMinPerPc } from './targets.js';
 
 const eq = (a: unknown, b: unknown, m: string): void => {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${m}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`);
@@ -108,5 +108,15 @@ eq(minPerPcToSec(''), null, 'blank → no stage');
 eq(minPerPcToSec('0'), null, 'zero is not a rate');
 eq(secToMinPerPc(150), '2.5', '150s prints 2.5');
 eq(fmtMinPerPc(180), '3m', '180s prints 3m');
+
+// Whole pieces due: the sixth of 5.67 is still on the machine.
+eq([pctOfTarget(5, 5.67), pctOfTarget(30, 34.29), pctOfTarget(1, 0.9)], [100, 88, null], 'made against the whole pieces due, and nothing before one is');
+
+// A machine entered by hand: its dias together, each against its own typed hours.
+const ran = (dia: string, processingSec: number, pieces: number, target: number, stage = 'Cutting') => ({ dia, dims: '', stage, processingSec, from: '', to: '', pieces, target });
+eq(typedScore([]), null, 'nothing typed with a product: no target');
+eq(typedScore([ran('232 mm', 420, 60, 64.3)]), { dias: ['232 mm'], dia: '232 mm', stage: 'Cutting', sec: 420, pieces: 60, target: 64.3 }, 'one dia keeps its cycle time');
+const two = typedScore([ran('232 mm', 420, 34, 38), ran('273 mm', 540, 15, 20)]);
+eq([two?.dia, two?.stage, two?.sec, two?.pieces, two?.target], ['232 mm + 273 mm', 'Cutting', null, 49, 58], 'two dias add up, and have no one cycle time');
 
 console.log('targets: all checks passed');

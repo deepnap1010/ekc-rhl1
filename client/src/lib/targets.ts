@@ -10,6 +10,8 @@
 // and only the display rounds, because either rounding compounds into a lie by
 // the end of a day.
 
+import type { MadeOf } from '../types/api';
+
 export interface AssignmentRange {
   effectiveFrom: string | Date;
   effectiveTo?: string | Date | null;   // null/undefined = still active
@@ -134,6 +136,29 @@ export function fmtProcessing(sec: number): string {
 
 /** Per-hour rate for a processing time — the number supervisors sanity-check. */
 export const hourlyRate = (processingSec: number): number => targetUnits(processingSec, 3_600_000);
+
+/** Made against the WHOLE pieces due — "5 of 5" is 100 %, with the sixth still on
+ *  the machine. null until a whole piece is due. */
+export const pctOfTarget = (pieces: number, target: number): number | null => {
+  const due = Math.floor(target + 1e-9);
+  return due > 0 ? Math.round((pieces / due) * 100) : null;
+};
+
+/** What was typed in for a machine entered by hand, all its dias together, against
+ *  what the typed hours allow. Its target is only ever of those hours: a shift
+ *  nobody has entered yet is not one it fell behind in. `sec` is its one cycle
+ *  time, or null when it made two things at two. null = nothing typed that has a
+ *  target. */
+export function typedScore(products?: MadeOf[] | null): { dias: string[]; dia: string; stage: string; sec: number | null; pieces: number; target: number } | null {
+  if (!products?.length) return null;
+  const each = (f: (p: MadeOf) => string): string[] => [...new Set(products.map(f))];
+  const secs = new Set(products.map((p) => p.processingSec)), dias = each((p) => p.dia);
+  return {
+    dias, dia: dias.join(' + '), stage: each((p) => p.stage).join(' + '),
+    sec: secs.size === 1 && dias.length === 1 ? products[0].processingSec : null,
+    pieces: products.reduce((n, p) => n + p.pieces, 0), target: products.reduce((n, p) => n + p.target, 0),
+  };
+}
 
 // ── min/pc ⇄ seconds — the dia forms type in MINUTES per piece ───────────────
 export const minPerPcToSec = (v: string): number | null => {

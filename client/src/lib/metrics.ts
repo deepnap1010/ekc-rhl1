@@ -122,7 +122,7 @@ export function fmtAge(ms: number): string {
 // header can never disagree.
 export interface ActivitySum {
   machines: number; reported: number;
-  manual: number;                                                     // of those, entered by hand: pieces, and no time at all
+  manual: number;                                                     // of those, entered by hand: pieces, and of their time only the stops typed in
   running: number; idle: number; stopped: number; offline: number;   // machine COUNTS by observed state
   production: number; reportedProduction: number;                     // pcs, typed ones included (and how many machines reported a counter)
   avgTemp: number | null; reportedTemp: number;                       // degC, meaned over the machines that report one

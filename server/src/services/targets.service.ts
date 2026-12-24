@@ -12,10 +12,14 @@
 // spans) so the client can offer "subtract downtime from targets" as a VIEW —
 // both numbers ship, nothing is decided for the reader.
 //
+// A machine entered by hand has a target only for the hours somebody typed pieces
+// for, at the dia typed with them (utils/corrections heldTo).
+//
 // Hours and production days follow the plant's clock: hour buckets on IST hour
 // boundaries (UTC buckets would put the plant's 10:00–11:00 into two rows),
 // days rolling at 07:00 IST like everything else in this app.
 import { Telemetry } from '../models/Telemetry.js';
+import { Machine } from '../models/Machine.js';
 import { MachineAssignment } from '../models/MachineAssignment.js';
 import { DowntimeEvent } from '../models/DowntimeEvent.js';
 import { AppConfig, type IBreak } from '../models/AppConfig.js';
@@ -24,8 +28,9 @@ import { flattenData } from '../utils/flatten.js';
 import { pickProductionKey } from '../utils/production.js';
 import { clipSpans, type Span } from './activity.service.js';
 import { productionEventsBy } from './counters.service.js';
-import { loadCorrections, timeCuts, timeSplitWithin, cutOut } from '../utils/corrections.js';
+import { loadCorrections, timeCuts, timeSplitWithin, cutOut, heldTo, type Held } from '../utils/corrections.js';
 import { breakOverlapMs } from '../utils/breaks.js';
+import { refCandidates } from '../utils/machineRef.js';
 
 const IST_MS = 5.5 * 3_600_000;
 const HOUR = 3_600_000;
@@ -178,9 +183,20 @@ export async function computeTargets(
       $or: [{ effectiveTo: null }, { effectiveTo: { $gte: fromD } }],
     };
   if (refs) asgQ.machineRef = { $in: refs };
-  let assignments = await MachineAssignment.find(asgQ).lean();
+  let assignments: Held[] = await MachineAssignment.find(asgQ).lean();
   if (basis === 'window') {
     assignments = assignments.map((a) => ({ ...a, effectiveFrom: fromD, effectiveTo: null }));
+  }
+  // …and the ones whose pieces are typed in: held to what was typed with them.
+  const typed = (await Machine.find({ manual: true, ...(refs && { code: { $in: refs.flatMap(refCandidates) } }) }).select({ code: 1, lastReadingAt: 1 }).lean())
+    .flatMap((m) => (m.code ? [{ code: m.code, byHand: !m.lastReadingAt }] : []));
+  if (typed.length) {
+    const book = await loadCorrections(typed.map((m) => m.code), fromD, toD);
+    for (const { code, byHand } of typed) {
+      const its = (a: Held): boolean => a.machineRef.toUpperCase() === code.toUpperCase();
+      const held = heldTo(assignments.filter(its), book.get(code.toUpperCase()), byHand);
+      assignments = [...assignments.filter((a) => !its(a)), ...held.map((h) => ({ ...h, machineRef: code }))];
+    }
   }
   const machines = [...new Set(assignments.map((a) => a.machineRef))];
   if (!machines.length) return { rows: [], machines: [] };

@@ -136,6 +136,7 @@ r.get('/alerts', authorize('alerts'), alerts.listAlerts);
 // period reads the correction instead of the recorded data.
 r.get('/corrections', authorize('corrections'), corrections.listCorrections);
 r.post('/corrections', authorize('corrections', 'create'), corrections.createCorrection);
+r.put('/corrections/shift', authorize('corrections', 'create'), corrections.saveShift);   // one shift of a machine entered by hand, whole
 r.post('/corrections/:id/revoke', authorize('corrections', 'delete'), corrections.revokeCorrection);
 
 // RBAC — roles

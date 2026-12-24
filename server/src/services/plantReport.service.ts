@@ -27,7 +27,7 @@ import { MachineAssignment } from '../models/MachineAssignment.js';
 import { Telemetry } from '../models/Telemetry.js';
 import { refCandidates } from '../utils/machineRef.js';
 import { productionEventsBy } from './counters.service.js';
-import { loadCorrections, overlapOf, timeCuts, timeSplitWithin, cutOut } from '../utils/corrections.js';
+import { loadCorrections, overlapOf, timeCuts, timeSplitWithin, cutOut, isTypedStop, heldTo } from '../utils/corrections.js';
 import { computeTargets, type TargetRow } from './targets.service.js';
 import type { Span } from './activity.service.js';
 
@@ -50,7 +50,7 @@ export interface MachineDay {
   reasonsText: string;                            // the distinct reasons, joined — the plant's REASONS column
   dia: { name: string; dims: string; stage: string; cycleSec: number } | null;   // the assignment covering most of the day
   diaNames: string[];                             // every dia assigned on the day, most time first
-  corrected: boolean;                             // a correction from the error-correction book touches this day
+  corrected: boolean;                             // a correction touches this day — on a machine entered by hand, its PIECES were typed in
 }
 export interface PlantReport {
   from: Date; to: Date;
@@ -171,7 +171,8 @@ export function splitByEnvelope(s: number, e: number, es: number, ee: number): {
 }
 
 /** `byHand` names the machines whose pieces are typed in: the grid takes their
- *  pieces like anyone's, and books no time for them — nothing measured any. */
+ *  pieces like anyone's, and of their time only the stops that were typed in
+ *  too — nothing measured any. */
 export async function computePlantReport(
   machines: string[], from: Date, to: Date, tzMin: number, shifts: ShiftDef[], byHand: string[] = [],
 ): Promise<PlantReport> {
@@ -219,13 +220,17 @@ export async function computePlantReport(
   // booked as what the correction says instead; the days it touches are
   // marked, so the review sheets can show a figure as a person's word.
   const corrections = await loadCorrections(machines, from, to);
-  const cutsOf = (code: string) => timeCuts(corrections.get(code.toUpperCase()), fromMs, toMs);
+  const untimed = new Set(byHand.map((c) => c.toUpperCase()));
+  const cutsOf = (code: string) => timeCuts(corrections.get(code.toUpperCase()), fromMs, toMs)
+    .filter((x) => !untimed.has(code.toUpperCase()) || isTypedStop(x.c));
   for (const code of machines) {
     for (const c of corrections.get(code.toUpperCase()) || []) {
       const o = overlapOf(c, fromMs, toMs);
       if (o) for (const piece of splitByBucket(o.s, o.e, tzMin, shifts)) {
         const r = get(code, piece.day);
-        r.corrected = true;
+        // A stop typed in says nothing about the pieces: the day stays blank
+        // until somebody enters them, not 0.
+        if (c.pieces != null || !untimed.has(code.toUpperCase())) r.corrected = true;
         if (c.pieces != null) r.pieces[piece.shift] ??= 0;   // a typed 0 is a figure; a shift nobody typed in has none
       }
     }
@@ -305,9 +310,7 @@ export async function computePlantReport(
       first = false;
     }
   };
-  const untimed = new Set(byHand.map((c) => c.toUpperCase()));
   for (const code of machines) {
-    if (untimed.has(code.toUpperCase())) continue;
     const env = envelope.get(code.toUpperCase());
     const list = byMachine.get(code) || [];
     // A corrected period is nobody else's to describe: cut it out of every
@@ -316,7 +319,10 @@ export async function computePlantReport(
     const bookOffline = (s: number, e: number): void => {
       for (const part of cutOut(s, e, cuts)) for (const piece of splitByBucket(part.s, part.e, tzMin, shifts)) get(code, piece.day).downtimeMs.offline += piece.ms;
     };
-    if (!env) {
+    if (untimed.has(code.toUpperCase())) {
+      // Nothing ever listened to it, so it was neither heard nor lost: the
+      // stops typed in for it, booked below, are its whole account.
+    } else if (!env) {
       // Never heard in the window: nothing to say about idle or stopped; a
       // span that claims otherwise is a collector that died talking.
       if (list.length) bookOffline(fromMs, toMs);
@@ -364,13 +370,15 @@ export async function computePlantReport(
   for (const [k, set] of reasonSets) { const r = byKey.get(k); if (r) r.reasonsText = [...set].join(', '); }
 
   // The dia on the machine each day — every assignment that touched the day,
-  // the one covering most of it first.
+  // the one covering most of it first. On a machine entered by hand it is the
+  // dia typed with its pieces.
   const asgs = await MachineAssignment.find({
     machineRef: { $in: ids }, effectiveFrom: { $lte: to },
     $or: [{ effectiveTo: null }, { effectiveTo: { $gte: from } }],
   }).select({ machineRef: 1, effectiveFrom: 1, effectiveTo: 1, snapshot: 1 }).lean();
   for (const m of machines) {
-    const mine = asgs.filter((a) => codeOf.get(a.machineRef.toUpperCase()) === m);
+    const onIt = asgs.filter((a) => codeOf.get(a.machineRef.toUpperCase()) === m);
+    const mine = untimed.has(m.toUpperCase()) ? heldTo(onIt, corrections.get(m.toUpperCase()), true) : onIt;
     if (!mine.length) continue;
     for (const d of days) {
       const ds = dayStartMs(d, tzMin, shifts), de = ds + DAY_MS;

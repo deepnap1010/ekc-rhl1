@@ -51,13 +51,14 @@ const fmtDur = (ms: number): string => {
   const min = Math.round(ms / MIN_MS);
   return min >= 60 ? `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m` : `${min}m`;
 };
-/** "4h 10m run · 35m idle · 15m stopped" — or the older whole-period state. */
+/** "4h 10m run · 35m idle · 15m stopped" — or one state for the whole period:
+ *  an older entry, or a stop typed in for a machine entered by hand. */
 const describeTime = (c: MachineCorrection): string => {
   if (c.time) {
     const parts = [[c.time.runningMs, 'run'], [c.time.idleMs, 'idle'], [c.time.stoppedMs, 'stopped']] as [number, string][];
     return parts.filter(([ms]) => ms > 0).map(([ms, l]) => `${fmtDur(ms)} ${l}`).join(' · ') || 'as recorded';
   }
-  return c.state ? `all ${c.state}` : 'as recorded';
+  return c.state ? `${fmtDur(new Date(c.to).getTime() - new Date(c.from).getTime())} ${c.state}` : 'as recorded';
 };
 const TILES: { key: 'running' | 'idle' | 'stopped'; label: string; color: string }[] = [
   { key: 'running', label: 'Running (uptime)', color: '#0D9488' },
@@ -96,7 +97,8 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
   const name = machine?.name ?? (code ? mName(code) : '');
   // No collector on it: its pieces can be written here, its time cannot — the
   // server refuses that, because nobody was there to measure it.
-  const byHand = (machines || []).some((m) => String(m.code || m._id) === code && !!m.manual && !m.lastReadingAt);
+  const handMade = (machines || []).find((m) => String(m.code || m._id) === code && !!m.manual && !m.lastReadingAt);
+  const byHand = !!handMade;
 
   const [form, setForm] = useState({
     from: toLocalInput(from ?? new Date(new Date().setHours(0, 0, 0, 0))),
@@ -245,7 +247,7 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
             <input type="number" min={0} step={1} value={form.pieces} onChange={(e) => set('pieces', e.target.value)}
               placeholder={byHand ? 'e.g. 45' : 'leave empty to keep the recorded count'} className={`${inputCls} w-full data`} />
             <span className="text-[11px] text-steel">{byHand
-              ? 'This machine has no collector: its pieces are what is entered here, and no running, idle or stopped time is kept for it. “Add production” on the Dashboard does the same, one shift at a time.'
+              ? `This machine has no collector: its pieces are what is entered here. “Add production” on the Dashboard does it a shift at a time, with the product${handMade.takesDowntime ? ' and its downtime' : ''}. No running or idle time is kept for it.`
               : 'The number replaces whatever was counted inside the period — e.g. the 50 pieces made before the collector started. Counting continues from the telemetry after it.'}</span>
           </label>
 
@@ -291,7 +293,7 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
                     {!machine && <td className="px-3 py-1.5 whitespace-nowrap font-medium">{mName(c.machineRef)}</td>}
                     <td className="px-3 py-1.5 whitespace-nowrap data">{fmtTime(c.from)} → {fmtTime(c.to)}</td>
                     <td className="px-3 py-1.5 whitespace-nowrap">{describeTime(c)}{c.downtimeReason ? ` · ${c.downtimeReason}` : ''}</td>
-                    <td className="px-3 py-1.5 text-right data">{c.pieces == null ? '—' : fmtNum(c.pieces)}</td>
+                    <td className="px-3 py-1.5 text-right data">{c.pieces == null ? '—' : fmtNum(c.pieces)}{c.product && <span className="block text-[10px] text-steel whitespace-nowrap">{c.product.diaName}</span>}</td>
                     <td className="px-3 py-1.5 max-w-[220px] truncate" title={c.reason}>{c.reason}</td>
                     <td className="px-3 py-1.5 whitespace-nowrap">{c.createdBy?.name || ''}{c.revokedAt ? ` · revoked by ${c.revokedBy?.name || '?'}` : ''}</td>
                     <td className="px-3 py-1.5 text-right">

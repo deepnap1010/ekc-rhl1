@@ -26,4 +26,5 @@ eq(stageForMachine('SPG-08', named)?.key, 'spinning', 'hyphenated SPG too');
 eq(stageForMachine('ISB01', named)?.key, 'shot', 'ISB family → Internal Shot Blasting');
 eq(stageForMachine('QUENCHINGFURNACE02', named), null, 'aliases never widen to non-members');
 eq(stageForMachine('CUTTINGMACHINE05', null), null, 'no dia → null');
+eq([stageForMachine('PC01', named)?.key, stageForMachine({ code: 'P/C-3' }, named)?.key, stageForMachine('PCB01', named)], ['cutting', 'cutting', null], 'PC is pipe cutting, PCB is not');
 console.log('diaStage: all checks passed');

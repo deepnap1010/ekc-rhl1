@@ -184,6 +184,7 @@ export default function DowntimeAskSettings(): JSX.Element {
         The popup appears on the operator's screen once one of their machines has been idle or stopped for the ask-after time — also for a span that already ended, if it lasted that long and ended within the last two hours.
         Popup duration 0 keeps it on screen until answered; with a countdown, an unanswered span is left without a reason and can still get one on the Downtime page.
         Renaming or removing a reason changes future popups only — recorded reasons keep their words.
+        “Add production” offers this same list for the downtime of pipe cutting machines entered by hand.
       </p>
     </div>
   );

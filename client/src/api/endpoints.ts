@@ -139,7 +139,8 @@ export const machineApi = {
   history: (code: string, params?: Params) => get<Telemetry[]>(`/machines/${code}/history`, params),
   timeline: (code: string, params?: { from?: string; to?: string; page?: number; limit?: number }) => get<TimelineRow[]>(`/machines/${code}/timeline`, params),
   // Pieces made per hour over a window — the target board's bar chart.
-  hourly: (code: string, params: { from: string; to: string }) => get<HourlyProduction>(`/machines/${code}/hourly`, params),
+  // `form`: with what the "Add production" form offers for a machine entered by hand.
+  hourly: (code: string, params: { from: string; to: string; form?: '1' }) => get<HourlyProduction>(`/machines/${code}/hourly`, params),
   downtime: (code: string, params?: Params) => get<DowntimeEvent[]>(`/machines/${code}/downtime`, params),
 };
 
@@ -255,6 +256,14 @@ export const correctionApi = {
   // `replaces`: the entries this one takes the place of — the ones the person was shown.
   create: (body: { machineRef: string; from: string; to: string; time: CorrectionTime | null; pieces: number | null; downtimeReason?: string; reason: string; replaces?: string[] }) =>
     post<MachineCorrection>('/corrections', body),
+  // One shift of a machine entered by hand, whole: what it made and when it was off.
+  // `seen` = the entries the person was shown; `stops` left out leaves them alone.
+  saveShift: (body: {
+    machineRef: string; from: string; to: string;
+    products: { from: string; to: string; diaId?: string | null; pieces: number; sec: number }[];
+    stops?: { from: string; to: string; reason: string }[];
+    seen: string[];
+  }) => put<{ added: number; withdrawn: number }>('/corrections/shift', body),
   revoke: (id: string, reason?: string) => post<{ revoked: boolean }>(`/corrections/${id}/revoke`, { reason: reason || '' }),
 };
 

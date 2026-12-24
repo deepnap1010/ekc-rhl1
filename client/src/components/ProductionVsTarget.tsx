@@ -15,10 +15,12 @@
 //  downtime split. The server scopes the data, so operators only ever see
 //  their machines.
 //
-//  A machine entered BY HAND (no collector on it) has pieces and a shift, and
-//  nothing else: its card and its board show those two, with the button that
-//  types the pieces in — never a runtime, idle, stopped, availability or hourly
-//  figure, because nothing on the machine could have measured one.
+//  A machine entered BY HAND (no collector on it) has pieces and a shift: its
+//  card and its board show those two, with the button that types them in —
+//  never a runtime, idle, availability or hourly figure, because nothing on the
+//  machine could have measured one. Its target is of the hours somebody typed,
+//  at the cycle time of the dia typed with them; on pipe cutting its stops are
+//  typed on the same form, and shown as its downtime.
 //
 // Rates come from each machine's CURRENT assignment snapshot (frozen at
 // assignment time — see server/models/MachineAssignment), targets are the
@@ -30,11 +32,11 @@ import { useQuery, useQueries, keepPreviousData } from '@tanstack/react-query';
 import { Target, Ruler, ArrowUpRight, ArrowLeft, CheckCircle2, AlertTriangle, CircleSlash, Boxes, Flame } from 'lucide-react';
 import { Donut } from './charts';
 import { StatusPill, TimeStat } from './ui';
-import { AddProductionButton, ManualProductionModal, ManualShifts, ShiftTimes, useCanAddProduction } from './machine/ManualMachine';
+import { AddProductionButton, ManualProductionModal, ManualShifts, ManualStops, ShiftTimes, useCanAddProduction } from './machine/ManualMachine';
 import { machineApi, productionApi } from '../api/endpoints';
 import { useAppConfig } from '../hooks/useAppConfig';
 import { useAuthStore } from '../store/auth';
-import { windowNetMs, targetUnits, fmtTarget, fmtProcessing, hourlyRate, secToMinPerPc } from '../lib/targets';
+import { windowNetMs, targetUnits, typedScore, fmtTarget, fmtProcessing, hourlyRate, secToMinPerPc } from '../lib/targets';
 import { flowCompare, groupMachines, orderCards, type OrderPrefs } from '../lib/machineOrder';
 import { useMachineGroups, useMachineOrder } from '../hooks/useMachineGroups';
 import { isFurnaceRef } from '../lib/temperature';
@@ -76,7 +78,7 @@ interface TargetRow {
   row: MachineActivityRow;
   stage: string;         // the assignment's stage name
   dia: string;           // targets exist only for machines with a dia assigned
-  processingSec: number; // FROZEN on the assignment snapshot
+  processingSec: number; // FROZEN on the assignment snapshot; 0 = entered by hand, two dias at two rates
   target: number;        // exact — for timing only; everything scored uses `due`
   // Whole pieces due: what the machine could have FINISHED by now (5.67 → 5,
   // the 6th still on the machine). Every figure on this board — the ring, the
@@ -298,6 +300,16 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
     const now = Date.now();
     for (const row of [...boardRows].sort(flowCompare(order))) {
       if (row.production == null) continue;                       // no counter, nothing to compare
+      if (row.manual) {
+        const typed = typedScore(row.products);
+        if (!typed) continue;
+        const due = Math.floor(typed.target + 1e-9);
+        out.push({
+          row, dia: typed.dia, stage: typed.stage, processingSec: typed.sec ?? 0,
+          target: typed.target, due, actual: typed.pieces, diff: typed.pieces - due, firstDueAt: null,
+        });
+        continue;
+      }
       // Dia FIRST: the dia is the product, so a machine has no rate or target
       // until it's set up with one. Assigning a dia is what activates it here.
       const a = asgBy.get(row.code.toUpperCase());
@@ -347,9 +359,12 @@ export default function ProductionVsTarget({ rows, windowMs, windowLabel, from, 
         return {
           row,
           reason: row.production == null ? (row.manual ? 'no production entered yet' : 'no production counter')
+            : row.manual ? 'no product given'
             : !a ? 'no dia assigned'
               : 'no target in this window',
-          spec: a && { dia: a.snapshot.diaName, stage: a.snapshot.stageName, processingSec: a.snapshot.processingSec },
+          // Entered by hand: the one set on it stands only until something is typed.
+          spec: a && !(row.manual && row.production != null)
+            ? { dia: a.snapshot.diaName, stage: a.snapshot.stageName, processingSec: a.snapshot.processingSec } : undefined,
         };
       });
   }, [boardRows, targets, heatRows, asgBy]);
@@ -894,9 +909,9 @@ function UnmeasuredMachineBoard({ u, windowMs, windowLabel, from, to, fullDay }:
 }
 
 // ── A machine entered by hand, inside an opened group ───────────────────────
-// Its pieces, its shift, and the button that types them in. A div holding two
-// buttons — the body opens the machine, "Add production" opens the form —
-// because a button inside a button is neither.
+// Its pieces, its shift, its typed downtime, and the button that types them in.
+// A div holding two buttons — the body opens the machine, "Add production"
+// opens the form — because a button inside a button is neither.
 function ManualMachineCard({ s, windowLabel, from, to, onOpen, onAdd }: {
   s: GroupSlot; windowLabel: string; from?: string; to?: string;
   onOpen: () => void; onAdd?: () => void;
@@ -906,6 +921,7 @@ function ManualMachineCard({ s, windowLabel, from, to, onOpen, onAdd }: {
   const r = slotRow(s);
   const t = s.kind === 'scored' ? s.t : null;
   const spec = s.kind === 'scored' ? s.t : s.u.spec;
+  const loose = t ? loosePieces(s) : 0;
   return (
     <div className="card p-4 flex flex-col transition-all hover:shadow-md hover:border-accent/30 group">
       <button type="button" onClick={onOpen} title="Open this machine's board" className="flex-1 flex flex-col text-left w-full">
@@ -921,18 +937,19 @@ function ManualMachineCard({ s, windowLabel, from, to, onOpen, onAdd }: {
             <div className="mt-1.5 text-sm text-steel">Nothing entered yet</div>
           ) : (
             <div className="mt-1 flex items-baseline gap-1.5 flex-wrap">
-              <span className="data text-2xl font-bold leading-none" style={{ color: t && t.due > 0 ? attainColor(t.actual / t.due) : TEAL }}>{fmtNum(r.production)}</span>
+              <span className="data text-2xl font-bold leading-none" style={{ color: t && t.due > 0 ? attainColor(t.actual / t.due) : TEAL }}>{fmtNum(t ? t.actual : r.production)}</span>
               <span className="text-xs font-semibold text-primary/80">{t ? againstDue(t) : 'pcs'}</span>
             </div>
           )}
           {t && <div className="mt-2.5"><Bar actual={t.actual} target={t.due} /></div>}
           <div className="mt-1.5 text-[10px] text-steel truncate">
-            {spec ? `${spec.dia} · ${spec.stage} · ${fmtTarget(hourlyRate(spec.processingSec))}/hr`
-              : r.production == null ? 'entered by hand, shift by shift' : 'no target — no dia assigned'}
+            {spec ? `${spec.dia} · ${spec.stage}${spec.processingSec ? ` · ${fmtTarget(hourlyRate(spec.processingSec))}/hr` : ''}`
+              : r.production == null ? 'entered by hand, shift by shift' : 'no target: no product given'}
           </div>
+          {loose > 0 && <div className="mt-0.5 text-[10px] text-steel">+{fmtNum(loose)} pcs with no product, not scored</div>}
         </div>
 
-        <div className="mt-3"><ShiftTimes from={from} to={to} /></div>
+        <div className="mt-3"><ShiftTimes from={from} to={to} downMs={r.stoppedMs} /></div>
       </button>
       {onAdd && <div className="mt-3"><AddProductionButton onClick={() => onAdd()} /></div>}
     </div>
@@ -941,17 +958,18 @@ function ManualMachineCard({ s, windowLabel, from, to, onOpen, onAdd }: {
 
 // ── A machine entered by hand, opened ───────────────────────────────────────
 // What it made beside its shifts, where a measured machine has its machine
-// time. Each shift opens the entry form on itself.
+// time. Each shift opens the entry form on itself; the stops typed in for it
+// are listed under them.
 function ManualMachineBoard({ s, windowLabel, from, to, onAdd }: {
   s: GroupSlot; windowLabel: string; from?: string; to?: string;
   onAdd?: (from?: string, to?: string) => void;
 }): JSX.Element {
   const mName = useMachineName();
   const mTitle = useMachineTitle();
-  const can = useAuthStore((st) => st.can);
   const r = slotRow(s);
   const t = s.kind === 'scored' ? s.t : null;
   const spec = s.kind === 'scored' ? s.t : s.u.spec;
+  const loose = t ? loosePieces(s) : 0;
   const pct = t && t.due > 0 ? t.actual / t.due : null;
   return (
     <div className="card p-4">
@@ -962,14 +980,19 @@ function ManualMachineBoard({ s, windowLabel, from, to, onAdd }: {
           ? <span className="inline-flex items-center gap-1.5 pill bg-accent/10 text-accent data !text-[13px] !font-semibold !px-2.5 !py-1"><Ruler size={13} /> {spec.dia}</span>
           : s.kind === 'unmeasured' && r.production != null && <span className="inline-flex items-center gap-1.5 pill bg-base text-steel"><CircleSlash size={11} /> {s.u.reason}</span>}
         <span className="ml-auto inline-flex items-center gap-3 flex-wrap">
-          {spec && <span className="text-[11px] text-steel">{spec.stage} · {fmtProcessing(spec.processingSec)}/pc · target {fmtTarget(hourlyRate(spec.processingSec))}/hr</span>}
+          {spec && <span className="text-[11px] text-steel">{spec.stage}{spec.processingSec > 0 && ` · ${fmtProcessing(spec.processingSec)}/pc · target ${fmtTarget(hourlyRate(spec.processingSec))}/hr`}</span>}
           <Link to={`/machines/${encodeURIComponent(r.code)}`} className="text-[11px] text-accent hover:underline">Machine page</Link>
           {onAdd && <AddProductionButton onClick={() => onAdd()} />}
         </span>
       </div>
 
       <div className="mt-4 grid gap-5 md:grid-cols-[auto_minmax(0,1fr)] items-center">
-        {t ? <TargetDonut t={t} /> : (
+        {t ? (
+          <div>
+            <TargetDonut t={t} />
+            {loose > 0 && <div className="mt-2 text-center text-[11px] text-steel">+{fmtNum(loose)} pcs with no product, not scored</div>}
+          </div>
+        ) : (
           <div className="flex flex-col items-center justify-center px-4 min-w-[150px]">
             <span className={`data text-4xl font-bold leading-none ${r.production != null ? 'text-primary' : 'text-steel/60'}`}>{r.production != null ? fmtNum(r.production) : '—'}</span>
             <span className="text-[11px] text-steel mt-1.5 leading-tight">{r.production != null ? 'part produced' : 'nothing entered yet'}</span>
@@ -979,6 +1002,7 @@ function ManualMachineBoard({ s, windowLabel, from, to, onAdd }: {
         <div className="min-w-0">
           <div className="label mb-2">Shift timing</div>
           {from && to && <ManualShifts code={r.code} from={from} to={to} onAdd={onAdd} />}
+          {from && to && <ManualStops code={r.code} from={from} to={to} takes={r.takesDowntime} downMs={r.stoppedMs} />}
         </div>
       </div>
 
@@ -986,7 +1010,7 @@ function ManualMachineBoard({ s, windowLabel, from, to, onAdd }: {
         <div className="mt-4 space-y-2">
           <div className="grid grid-cols-2 gap-2">
             <Stat label="Performance" value={pct == null ? '—' : `${Math.round(pct * 100)}%`} color={pct == null ? SLATE : attainColor(pct)}
-              sub={pct == null ? (t.firstDueAt ? `from ${clockHM(t.firstDueAt)}` : 'under 1 piece due') : 'of target'} />
+              sub={pct == null ? 'under 1 piece due' : 'of target'} />
             <Stat label={t.diff === 0 ? 'On target' : t.diff > 0 ? 'Ahead' : 'Behind'} value={String(Math.abs(t.diff))} color={t.diff >= 0 ? TEAL : RED} sub="pcs vs target" />
           </div>
           <Bar actual={t.actual} target={t.due} />
@@ -994,8 +1018,9 @@ function ManualMachineBoard({ s, windowLabel, from, to, onAdd }: {
       )}
 
       <div className="mt-3 text-[11px] text-steel">
-        {BY_HAND}, so there is no runtime, idle or stopped time to show.
-        {s.kind === 'unmeasured' && s.u.reason.includes('dia') && can('settings', 'view') && <> Set a dia on it to score these pieces against a target. <Link to="/settings?section=diastages" className="text-accent hover:underline">Settings → Dia &amp; Stages</Link></>}
+        {BY_HAND}, so there is no {r.takesDowntime ? 'runtime or idle time to show. Its downtime is what is entered here.' : 'runtime, idle or stopped time to show.'}
+        {t ? ' The target is for the hours entered, not the whole window.'
+          : r.production != null && ' Pick the product in “Add production” to give these pieces a target.'}
       </div>
     </div>
   );
@@ -1026,7 +1051,13 @@ function AttentionLine({ rows }: { rows: MachineActivityRow[] }): JSX.Element | 
 
 // Every dia on a group's machines, the scored and the ones still waiting for a
 // figure alike. None at all is the only case where "set a dia" is the answer.
-const diasOf = (g: GroupTargets): string[] => [...new Set(g.slots.flatMap((s) => (s.kind === 'scored' ? s.t.dia : s.u.spec?.dia) ?? []))];
+const diasOf = (g: GroupTargets): string[] => [...new Set(g.slots.flatMap((s) => (s.kind !== 'scored' ? s.u.spec?.dia ?? []
+  : s.t.row.manual ? (s.t.row.products ?? []).map((p) => p.dia) : s.t.dia)))];
+
+/** Pieces a machine made that nothing sets a target for: all of them when it cannot
+ *  be scored; entered by hand, also the ones typed without a product. */
+const loosePieces = (s: GroupSlot): number => (slotRow(s).production ?? 0) - (s.kind === 'scored' ? s.t.actual : 0);
+const loosePiecesOf = (g: GroupTargets): number => g.slots.reduce((n, s) => n + loosePieces(s), 0);
 
 // ── ADMIN · one production group ─────────────────────────────────────────────
 function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.Element {
@@ -1047,7 +1078,9 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
   // the machine page said so. The number was in the row the whole time — only
   // the dia was missing, and a missing dia is a missing TARGET, not a missing
   // count. So it is printed beside the zero instead of being withheld.
-  const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
+  const offPieces = loosePiecesOf(g);
+  // All entered by hand: their dia is given with the pieces, not set on the machine.
+  const byHand = allRows.every((r) => r.manual);
   // Nothing on this card has a dia, so there is no target to be a percentage
   // OF — but there are pieces, and they are this group's production. They go
   // in the headline, not in a footnote under a zero: "0 PART PRODUCED / +43
@@ -1086,7 +1119,7 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
           <div className="data text-xl font-bold leading-none text-primary">{counted ? fmtNum(made) : '—'}</div>
           <div className="label mt-0.5">Part produced</div>
           {!noTarget && offPieces > 0 && (
-            <div className="text-[10px] text-steel mt-0.5" title="Made by machines with no dia, so not scored against a target">
+            <div className="text-[10px] text-steel mt-0.5" title="Made with no dia given, so not scored against a target">
               +{fmtNum(offPieces)} not scored
             </div>
           )}
@@ -1095,7 +1128,7 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
           {noTarget && dias.length === 0 ? (
             <>
               <div className="text-sm font-semibold leading-none text-steel mt-1.5">No target</div>
-              <div className="label mt-0.5">dia not set</div>
+              <div className="label mt-0.5">{byHand ? 'no product given' : 'dia not set'}</div>
             </>
           ) : noTarget ? (
             <>
@@ -1113,7 +1146,7 @@ function GroupCard({ g, onOpen }: { g: GroupTargets; onOpen: () => void }): JSX.
       {/* A progress bar with no target would be measuring against nothing. The
           space says what to do about it instead. */}
       {!noTarget ? <div className="mt-2"><Bar actual={actual} target={target} /></div>
-        : dias.length === 0 && <div className="mt-2 text-[10px] text-steel">Set a dia to score these against a target.</div>}
+        : dias.length === 0 && <div className="mt-2 text-[10px] text-steel">{byHand ? 'The target follows from the product picked in “Add production”.' : 'Set a dia to score these against a target.'}</div>}
 
       <div className="mt-3 space-y-1.5">
         <AttentionLine rows={allRows} />
@@ -1145,7 +1178,7 @@ function GroupSummary({ g, windowMs, from, to }: { g: GroupTargets; windowMs: nu
   const allRows = g.slots.map(slotRow);
   // Same as the card this was opened from: pieces we can count but not score,
   // and the headline they belong in when nothing here has a dia.
-  const offPieces = g.unmeasured.reduce((n, u) => n + (u.row.production ?? 0), 0);
+  const offPieces = loosePiecesOf(g);
   const noTarget = !scorable;
   const made = noTarget ? offPieces : actual;
   const counted = allRows.some((r) => r.production != null);
@@ -1181,7 +1214,7 @@ function GroupSummary({ g, windowMs, from, to }: { g: GroupTargets; windowMs: nu
         {scorable && target > 0 ? `${Math.round(pct * 100)}%` : noTarget && made > 0 ? fmtNum(made) : '—'}</div>
       <div className="label mt-0.5 mb-3">
         {noTarget
-          ? (made > 0 ? (anyDia ? 'pcs · nothing to score yet' : 'pcs · no dia set, so no target') : anyDia ? 'nothing to score yet' : 'nothing scorable in this window')
+          ? (made > 0 ? (anyDia ? 'pcs · nothing to score yet' : allByHand ? 'pcs · no product given, so no target' : 'pcs · no dia set, so no target') : anyDia ? 'nothing to score yet' : 'nothing scorable in this window')
           : `${target > 0 ? 'of target' : 'no piece due yet'}${avail}`}
       </div>
       <div className="flex items-end justify-between gap-2">
@@ -1189,20 +1222,20 @@ function GroupSummary({ g, windowMs, from, to }: { g: GroupTargets; windowMs: nu
           <div className="data text-lg font-bold leading-none text-primary">{counted ? fmtNum(made) : '—'}</div>
           <div className="label mt-0.5">Produced</div>
           {!noTarget && offPieces > 0 && (
-            <div className="text-[10px] text-steel mt-0.5" title="Made by machines with no dia, so not scored against a target">
+            <div className="text-[10px] text-steel mt-0.5" title="Made with no dia given, so not scored against a target">
               +{fmtNum(offPieces)} not scored
             </div>
           )}
         </div>
         <div className="text-right">
           {noTarget && !anyDia
-            ? <><div className="text-sm font-semibold leading-none text-steel mt-1">No target</div><div className="label mt-0.5">dia not set</div></>
+            ? <><div className="text-sm font-semibold leading-none text-steel mt-1">No target</div><div className="label mt-0.5">{allByHand ? 'no product given' : 'dia not set'}</div></>
             : <><div className="data text-lg font-bold leading-none text-steel">{noTarget ? '—' : fmtTarget(target)}</div><div className="label mt-0.5">Target</div></>}
         </div>
       </div>
       {!noTarget ? <div className="mt-2 mb-3"><Bar actual={actual} target={target} /></div>
-        : <div className="mt-2 mb-3 text-[10px] text-steel">{anyDia ? '' : 'Set a dia on these machines to score them against a target.'}</div>}
-      {allByHand ? <div className="mb-3"><ShiftTimes from={from} to={to} /></div> : (
+        : <div className="mt-2 mb-3 text-[10px] text-steel">{anyDia ? '' : allByHand ? 'The target follows from the product picked in “Add production”.' : 'Set a dia on these machines to score them against a target.'}</div>}
+      {allByHand ? <div className="mb-3"><ShiftTimes from={from} to={to} downMs={stop} /></div> : (
         <div className="grid grid-cols-3 gap-1.5 mb-3">
           <TimeStat label="Runtime" ms={run} color={TEAL} />
           <TimeStat label="Idle" ms={idle} color={AMBER} />
@@ -1228,7 +1261,8 @@ function GroupSummary({ g, windowMs, from, to }: { g: GroupTargets; windowMs: nu
 // machine's frozen rate, breaks excluded.
 //
 // TWO MODES, because a group with no dia has a week worth seeing too:
-//   · % of target, when any machine here has a rate to be measured against;
+//   · % of target, when any machine here has a rate to be measured against, or
+//     had its pieces typed in with their dia on any of these days;
 //   · pieces per day, when none has — scaled to the group's own best day, which
 //     is the only honest scale available when there is nothing to divide by.
 // Which one is showing is printed above the bars, so a 90 in pieces mode is
@@ -1262,8 +1296,7 @@ function GroupWeekChart({ g }: { g: GroupTargets }): JSX.Element {
     () => new Set([...g.targets.map((t) => t.row.code), ...g.unmeasured.map((u) => u.row.code)]),
     [g],
   );
-  const rates = useMemo(() => new Map(g.targets.map((t) => [t.row.code, t.processingSec])), [g]);
-  const byPieces = rates.size === 0;
+  const rates = useMemo(() => new Map(g.targets.filter((t) => !t.row.manual).map((t) => [t.row.code, t.processingSec])), [g]);
   const results = useQueries({
     queries: days.map((d) => ({
       queryKey: ['activity', d.fromISO, d.toISO],
@@ -1284,13 +1317,17 @@ function GroupWeekChart({ g }: { g: GroupTargets }): JSX.Element {
       if (!codes.has(row.code) || row.production == null) continue;
       seen = true;
       pieces += row.production;
-      const sec = rates.get(row.code);
+      // Entered by hand: that day's own dias, over the hours typed for them.
+      const typed = row.manual ? typedScore(row.products) : null;
+      if (typed) { actual += typed.pieces; target += typed.target; }
+      const sec = row.manual ? 0 : rates.get(row.code);
       if (!sec) continue;
       actual += row.production;
       target += targetUnits(sec, netMs);
     }
     return { ...d, actual, target, pieces, seen, pct: target > 0 ? actual / target : null };
   });
+  const byPieces = rates.size === 0 && !bars.some((b) => b.target > 0);
   const anyData = byPieces ? bars.some((b) => b.seen) : bars.some((b) => b.pct != null);
   // Pieces have no natural ceiling, so the week scales to its own best day.
   const peak = Math.max(1, ...bars.map((b) => b.pieces));

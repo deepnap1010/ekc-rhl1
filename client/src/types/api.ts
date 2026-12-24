@@ -157,6 +157,8 @@ export interface Machine {
   /** Registered by hand — no collector posts for it. Its pieces are typed in
    *  per shift and nothing is recorded about its running or idle time. */
   manual?: boolean;
+  /** …and it is on pipe cutting, so its downtime is typed in too. */
+  takesDowntime?: boolean;
   _id: string;
   name?: string;
   code?: string;
@@ -239,9 +241,12 @@ export interface MachineActivityRow {
   type: string | null;
   status: string;      // dominant state during the range: running | idle | stopped | offline | manual
   /** Nothing measured this machine in the range: its pieces are typed in, a
-   *  shift at a time. The four time buckets are 0 because they are UNKNOWN, not
-   *  because it stood still — never print them, or divide by its window. */
+   *  shift at a time. Running, idle and signal lost are 0 because they are
+   *  UNKNOWN, not because it stood still — never print them, or divide by its
+   *  window. `stoppedMs` is the stops somebody typed in: 0 = none entered. */
   manual?: boolean;
+  /** Entered by hand and on pipe cutting: its downtime is typed in too. */
+  takesDowntime?: boolean;
   live: boolean;       // machine actually sent telemetry in the range
   readings: number;
   firstSeen: string | null;
@@ -255,6 +260,9 @@ export interface MachineActivityRow {
   productionKey: string | null;   // which signal the delta was read from
   productionFrom: string | null;  // set when an UPSTREAM machine counted it
   productionLagMs: number;        // how far behind that count runs here
+  /** Entered by hand: those pieces dia by dia, each against what the hours typed
+   *  for it should have made. Pieces typed without a dia are on no line here. */
+  products?: MadeOf[];
   avgTemp: number | null;         // mean MEASURED temperature over the range (furnaces)
   tempZones: number;              // work zones that mean was taken over (0 = no temp signal)
   corrected?: boolean;            // a correction from the error-correction book overlaps the range
@@ -275,6 +283,8 @@ export interface MachineCorrection {
   time: CorrectionTime | null;     // null = as recorded
   state: CorrectionState | null;   // older rows: the whole period in one state
   pieces: number | null;           // null = as recorded
+  /** Entered by hand: the dia the pieces were. null = none on the list; absent = nobody was asked. */
+  product?: { diaId: string; diaName: string; dims?: string; stageName: string; processingSec: number } | null;
   downtimeReason: string;
   reason: string;
   createdBy: { id: string; name: string };
@@ -306,7 +316,7 @@ export interface DowntimeEvent {
   breakMs?: number;                       // popup queue only: how much of the span was a planned break
   reason?: string;
   reportedBy?: string;
-  reasonSource?: '' | 'popup' | 'edit';   // how the reason got here
+  reasonSource?: '' | 'popup' | 'edit' | 'hand';   // how the reason got here ('hand' = the whole stop was typed in)
   reasonAt?: string | null;
   askedAt?: string | null;                // the popup asked and timed out
   acknowledged?: boolean;
@@ -716,6 +726,30 @@ export interface HourlyProduction {
    *  the window touches instead, up to now. */
   manual?: boolean;
   shifts?: ShiftEntry[];
+  /** The downtime typed in for it, oldest first (pipe cutting only). */
+  stops?: TypedStop[];
+  /** What the "Add production" form offers — only when asked for, by someone who may enter. */
+  form?: {
+    dias: ProductChoice[];
+    untimed: string[];          // dias nobody has given a cycle time for this machine
+    suggest: string | null;     // the one it is most likely on
+    downtime: boolean;          // its downtime is typed in too
+  };
+}
+/** One dia of a hand-entered machine over the hours typed for it: the pieces made,
+ *  and the pieces its cycle time sets for those hours. */
+export interface MadeOf {
+  dia: string; dims: string; stage: string; processingSec: number;
+  from: string; to: string; pieces: number; target: number;
+}
+/** A dia as one machine makes it: the stage it does, and its cycle time there. */
+export interface ProductChoice { id: string; name: string; dims: string; stage: string; sec: number }
+/** One line somebody typed: a count, the hours it covers, and which dia it was. */
+export interface EntryLine {
+  id: string; pieces: number; by: string; mine: boolean;
+  from: string; to: string;
+  product?: ProductChoice | null;   // null = none on the list; absent = nobody was asked
+  soFar: boolean;                   // typed while the shift was still running, up to that minute
 }
 /** One shift of a hand-entered machine: its own times, and what was typed for it. */
 export interface ShiftEntry {
@@ -725,8 +759,18 @@ export interface ShiftEntry {
   pieces: number | null;      // for the whole shift — null = nobody has entered anything
   inWindow: number | null;    // the part of it inside the window asked for
   upTo: string | null;        // how far into the shift the figure reaches
-  /** What a new figure would take the place of — only sent to people who may enter one. */
-  entries?: { id: string; pieces: number; by: string; mine: boolean }[];
+  products?: MadeOf[];        // …dia by dia, in the order they ran
+  /** The lines behind it — only sent to people who may enter one. */
+  entries?: EntryLine[];
+}
+/** One stop typed in for a hand-entered machine: off from here to there, and why. */
+export interface TypedStop {
+  from: string;
+  to: string;
+  ms: number;                 // the part of it inside the window asked for
+  reason: string;
+  /** Only sent to people who may enter or withdraw one. */
+  id?: string; by?: string; mine?: boolean;
 }
 
 // The name people call a machine. Server-side and shared, so one rename
@@ -780,6 +824,9 @@ export interface DiaTraceRow {
   produced: number | null;  // null = machine has no counter
   assignedBy: string;
   truncated: boolean;       // began before the 92-day counting window
+  /** Entered by hand: the hours typed for the run, and the pieces they allow. */
+  heldMs?: number;
+  target?: number;
 }
 
 export interface AuditRow {

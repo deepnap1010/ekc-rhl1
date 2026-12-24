@@ -11,7 +11,7 @@ import PageHeader from '../components/PageHeader';
 import { fmtCompact, fmtNum, fmtDuration, prettyKey, prettyType, fmtTime } from '../lib/format';
 import { paramLabel, isRawAddress, flattenParams } from '../lib/params';
 import { productionValue, borrowedFrom } from '../lib/production';
-import { windowNetMs, targetUnits, achievementPct, fmtTarget, secToMinPerPc } from '../lib/targets';
+import { windowNetMs, targetUnits, typedScore, achievementPct, pctOfTarget, fmtTarget, secToMinPerPc } from '../lib/targets';
 import { useAuthStore } from '../store/auth';
 import { AssignDiaModal, useDiaControl } from '../components/machine/AssignDia';
 import DiaTraceModal from '../components/machine/DiaTraceModal';
@@ -696,6 +696,20 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   });
   const trend = cardStats?.metrics?.[0];
 
+  // Produced vs target, once there is a dia. Target = the DIA's rate over the
+  // card's whole day window (net of breaks) — when it was assigned is irrelevant
+  // to the quota. Entered by hand, it is the dias typed with the pieces, over the
+  // hours typed for them.
+  const typed = handWindow ? typedScore(activity?.products) : null;
+  const score = ((): { stage: string; sec: number | null; made: number; target: number; pct: number | null } | null => {
+    if (typed) return { stage: typed.stage, sec: typed.sec, made: typed.pieces, target: typed.target, pct: pctOfTarget(typed.pieces, typed.target) };
+    if (handWindow || furnace || dark || !assignment || !dayFrom || !dayTo || activity?.production == null) return null;
+    const { stageName: stage, processingSec: sec } = assignment.snapshot;
+    const ms = windowNetMs(new Date(dayFrom).getTime(), Math.min(new Date(dayTo).getTime(), Date.now()), breaks);
+    const target = targetUnits(sec, ms);
+    return target > 0 ? { stage, sec, made: activity.production, target, pct: achievementPct(activity.production, sec, ms) } : null;
+  })();
+
   return (
     <>
     <Link
@@ -752,8 +766,8 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
           production — nobody on the floor could act on it.) */}
       <div className="flex items-center gap-2 mb-3 flex-wrap">
         <span className="ml-auto inline-flex items-center gap-1.5">
-          {assignment
-            ? <span className="pill bg-accent/10 text-accent data !text-[10px] max-w-[110px] truncate" title={`${assignment.snapshot.diaName} · ${assignment.snapshot.stageName}`}>{assignment.snapshot.diaName}</span>
+          {typed || assignment
+            ? <span className="pill bg-accent/10 text-accent data !text-[10px] max-w-[110px] truncate" title={typed ? `${typed.dia} · ${typed.stage}` : `${assignment?.snapshot.diaName} · ${assignment?.snapshot.stageName}`}>{typed?.dia ?? assignment?.snapshot.diaName}</span>
             : <span className="text-[10px] text-steel/60">no dia</span>}
           {canSetDia && (
             <button
@@ -811,41 +825,28 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
         )}
       </div>
 
-      {/* Produced vs target when a DIA is assigned. Target = the DIA's rate over
-          the card's whole day window (net of breaks) — when it was assigned is
-          irrelevant to the quota. The DIA label (or "Set DIA") opens the
-          assignment modal right here. Below 60% runs amber. */}
-      {/* Produced vs target when a DIA is assigned. Target = the DIA's rate over
-          the card's whole day window (net of breaks). Below 60% runs amber. */}
-      {!furnace && !dark && assignment && dayFrom && dayTo && activity?.production != null && (() => {
-        const winFrom = new Date(dayFrom).getTime();
-        const winTo = Math.min(new Date(dayTo).getTime(), Date.now());
-        const ms = windowNetMs(winFrom, winTo, breaks);
-        const target = targetUnits(assignment.snapshot.processingSec, ms);
-        const pct = achievementPct(activity.production, assignment.snapshot.processingSec, ms);
-        if (target <= 0) return null;
-        return (
-          <div className="mb-3 -mt-1">
-            <div className="flex items-center justify-between gap-2 text-[10px] mb-1">
-              <span className="text-steel truncate">{assignment.snapshot.stageName} · {secToMinPerPc(assignment.snapshot.processingSec)} min/pc</span>
-              <span className="data font-bold text-primary shrink-0">
-                {fmtNum(activity.production)} / {fmtTarget(target)}{pct != null ? ` · ${Math.round(pct)}%` : ''}
-              </span>
-            </div>
-            <div className="h-1.5 bg-line rounded-full overflow-hidden">
-              <div className="h-full rounded-full transition-all" style={{
-                width: `${Math.min(pct ?? 0, 100)}%`, background: '#1E293B',
-              }} />
-            </div>
+      {score && (
+        <div className="mb-3 -mt-1">
+          <div className="flex items-center justify-between gap-2 text-[10px] mb-1">
+            <span className="text-steel truncate">{score.stage}{score.sec ? ` · ${secToMinPerPc(score.sec)} min/pc` : ''}</span>
+            <span className="data font-bold text-primary shrink-0">
+              {fmtNum(score.made)} / {fmtTarget(score.target)}{score.pct != null ? ` · ${Math.round(score.pct)}%` : ''}
+            </span>
           </div>
-        );
-      })()}
+          <div className="h-1.5 bg-line rounded-full overflow-hidden">
+            <div className="h-full rounded-full transition-all" style={{
+              width: `${Math.min(score.pct ?? 0, 100)}%`, background: '#1E293B',
+            }} />
+          </div>
+        </div>
+      )}
 
       {/* TODAY's breakdown: uptime, idle, stopped, and the downtime TOTAL
           (idle + stopped). A machine entered by hand has none of the four —
-          only the shift its pieces were entered for. */}
+          only the shift its pieces were entered for, and on pipe cutting the
+          downtime that was typed in. */}
       <div className="mt-auto">
-      {handWindow ? <ShiftTimes from={dayFrom} to={dayTo} /> : (
+      {handWindow ? <ShiftTimes from={dayFrom} to={dayTo} downMs={activity?.stoppedMs} /> : (
       <div className="grid grid-cols-4 gap-1.5">
         <TimeStat label="Uptime" ms={activity?.runningMs} color={TEAL} />
         <TimeStat label="Idle" ms={activity?.idleMs} color={AMBER} />

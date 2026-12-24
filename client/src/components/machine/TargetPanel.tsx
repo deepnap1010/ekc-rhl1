@@ -4,6 +4,8 @@
 // assigned seconds ÷ the assignment's frozen processing time; produced = the
 // same verified counter steps every other surface shows. Over 100% keeps
 // filling — beating the target is the good case, not an error.
+// For a machine entered by hand it is what was typed in: the dias given with the
+// pieces, each against the hours typed for it. Nothing typed, nothing to show.
 import { useState, useEffect } from 'react';
 import { Target, UserRound } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -15,7 +17,7 @@ import { toast } from '../../store/toast';
 import { useMachineName } from '../../lib/machineName';
 import { useAppConfig } from '../../hooks/useAppConfig';
 import { fmtNum } from '../../lib/format';
-import { windowNetMs, targetUnits, achievementPct, fmtTarget, fmtRate, fmtProcessing, hourlyRate } from '../../lib/targets';
+import { windowNetMs, targetUnits, typedScore, achievementPct, pctOfTarget, fmtTarget, fmtRate, fmtProcessing, hourlyRate } from '../../lib/targets';
 import type { MachineActivityRow, OperatorSession } from '../../types/api';
 
 export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Today' }: {
@@ -39,10 +41,12 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
   // A window that has already CLOSED is history: it had a target even if the
   // machine carries no assignment today, so the report is fetched either way.
   const past = new Date(dayTo).getTime() <= Date.now();
+  const typed = actRow?.manual ? typedScore(actRow.products) : null;
   const { data: hourData, error } = useQuery({
     queryKey: ['targets-report', code, dayFrom, dayTo, groupBy, limit, 1],
     queryFn: () => productionApi.targets({ from: dayFrom, to: dayTo, machineId: code, groupBy, limit }),
-    enabled: !!current || past,
+    // Entered by hand there are no hours to draw, only days.
+    enabled: actRow?.manual ? !!typed && byDay : !!current || past,
     refetchInterval: 60_000,
     retry: false,
   });
@@ -65,9 +69,10 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
   // is deliberate. Taking the dia/stage off the report too means the card still
   // opens for a machine that has since been unassigned.
   const rows = hourData?.data || [];
-  const snap = current?.snapshot ?? (rows.length
-    ? { diaName: rows[0].dia, dims: rows[0].dims, stageName: rows[0].stage, processingSec: rows[0].processingSec }
-    : null);
+  const snap = actRow?.manual ? typed && { diaName: typed.dia, dims: '', stageName: typed.stage, processingSec: typed.sec ?? 0 }
+    : current?.snapshot ?? (rows.length
+      ? { diaName: rows[0].dia, dims: rows[0].dims, stageName: rows[0].stage, processingSec: rows[0].processingSec }
+      : null);
   if (!snap) return null;               // nothing was assigned then, and nothing is now
 
   const winFrom = new Date(dayFrom).getTime();
@@ -80,9 +85,10 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
   const ms = windowNetMs(winFrom, winTo, breaks);
   const sec = snap.processingSec;
   const historical = past && rows.length > 0;
-  const target = historical ? rows.reduce((n, r) => n + r.target, 0) : targetUnits(sec, ms);
-  const produced = actRow?.production ?? null;
+  const target = typed ? typed.target : historical ? rows.reduce((n, r) => n + r.target, 0) : targetUnits(sec, ms);
+  const produced = typed ? typed.pieces : actRow?.production ?? null;
   const pct = produced == null ? null
+    : typed ? pctOfTarget(produced, target)
     : historical ? (target > 0 ? Math.round((produced / target) * 1000) / 10 : null)
     : achievementPct(produced, sec, ms);
   const borrowed = actRow?.productionFrom || null;
@@ -99,7 +105,7 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
         <Target size={15} className="text-accent" />
         <h3 className="font-semibold text-sm text-primary flex-1">Target · {label}</h3>
         <span className="text-[11px] text-steel">
-          {snap.diaName}{snap.dims ? ` · ${snap.dims}` : ''} — {snap.stageName} · {fmtProcessing(sec)}/unit → {fmtRate(hourlyRate(sec))}/hr
+          {snap.diaName}{snap.dims ? ` · ${snap.dims}` : ''} — {snap.stageName}{sec > 0 && ` · ${fmtProcessing(sec)}/unit → ${fmtRate(hourlyRate(sec))}/hr`}
         </span>
         <OperatorBadge code={code} />
       </div>
@@ -129,6 +135,7 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
             {remaining != null && <span>{remaining <= 0 ? 'Target met' : `${fmtTarget(remaining)} to go`}</span>}
             {pct != null && over && <span className="text-accent font-semibold">{pct}% — ahead of target</span>}
             {borrowed && <span>counted at {borrowed} · 2 min behind</span>}
+            {typed && <span>the target is for the hours entered</span>}
           </div>
           {/* thin progress bar mirrors the ring for a straight-line read */}
           <div className="h-1.5 bg-line rounded-full overflow-hidden mt-3">
@@ -147,8 +154,8 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
       {!!error && (
         <div className="mt-5 pt-4 border-t border-line text-[11px] text-steel">{(error as Error).message}</div>
       )}
-      {/* …and no hours for a machine entered by hand: one figure a shift,
-          spread evenly over it, would draw eight bars nobody observed. */}
+      {/* …and no hours for a machine entered by hand: one figure, spread evenly
+          over the time it was typed for, would draw bars nobody observed. */}
       {hours.length >= 2 && (byDay || !actRow?.manual) && (() => {
         const max = Math.max(...hours.map((h) => Math.max(h.actual, h.target)), 1);
         return (

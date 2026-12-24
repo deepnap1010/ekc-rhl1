@@ -244,13 +244,15 @@ export function subjectFor(s: Pick<IReportSchedule, 'name' | 'subject'>, win: Re
 }
 
 /** Why a section has no figure: no machine in it counts, or nobody typed one in. */
-const noPieces = (x: WorkbookDigest['sections'][number]): string => (x.downtimeHours == null ? 'nothing entered' : 'no counter');
+const noPieces = (x: WorkbookDigest['sections'][number]): string => (x.byHand ? 'nothing entered' : 'no counter');
 
 export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: WorkbookDigest, opts: { file: string; attached: boolean; tooBig: boolean; sentAt: number; shifts: ShiftDef[] }): { subject: string; text: string; html: string } {
   const subject = subjectFor(s, win, digest.scope, opts.sentAt);
   const { when } = describeSchedule(s, opts.shifts);
   const tgt = digest.target != null ? `target ${int(digest.target)} · ${pct(digest.achievement)} achieved` : 'no dia assigned — no target';
   const downtime = digest.idleMs + digest.stoppedMs;
+  // Every machine in it entered by hand: no runtime, idle time or availability to report.
+  const byHand = digest.sections.length > 0 && digest.sections.every((x) => x.byHand);
   const fileLine = opts.attached
     ? `The full review workbook is attached: ${opts.file}.`
     : opts.tooBig
@@ -264,11 +266,12 @@ export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: Workbo
   if (s.includeSummary) {
     lines.push(
       `Pieces made: ${int(digest.production)} (${tgt})`,
-      `Availability: ${pct(digest.availability)} · runtime ${dur(digest.runningMs)} · idle ${dur(digest.idleMs)} · stopped ${dur(digest.stoppedMs)} · downtime ${dur(downtime)}`,
+      ...(!byHand ? [`Availability: ${pct(digest.availability)} · runtime ${dur(digest.runningMs)} · idle ${dur(digest.idleMs)} · stopped ${dur(digest.stoppedMs)} · downtime ${dur(downtime)}`]
+        : downtime > 0 ? [`Downtime: ${dur(downtime)} (entered by hand)`] : []),
       ...(digest.offlineMs >= MIN ? [`Signal lost: ${dur(digest.offlineMs)} (no data from the machine — not downtime)`] : []),
       `Machines: ${digest.machines} (${digest.reporting} sent data) · downtime events: ${digest.downtimeEvents}${digest.openNow ? ` (${digest.openNow} still open)` : ''}`,
       '',
-      ...digest.sections.map((x) => `${x.name}: ${x.production == null ? noPieces(x) : `${int(x.production)} pcs`}${x.target != null ? ` / ${int(x.target)} (${pct(x.achievement)})` : ''}${x.downtimeHours == null ? ' · entered by hand' : ` · availability ${pct(x.availability)} · downtime ${x.downtimeHours} h`}`),
+      ...digest.sections.map((x) => `${x.name}: ${x.production == null ? noPieces(x) : `${int(x.production)} pcs`}${x.target != null ? ` / ${int(x.target)} (${pct(x.achievement)})` : ''}${x.byHand ? ' · entered by hand' : ` · availability ${pct(x.availability)}`}${x.downtimeHours == null ? '' : ` · downtime ${x.downtimeHours} h`}`),
       '',
     );
   }
@@ -287,9 +290,9 @@ export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: Workbo
     '<table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;margin:16px 0">',
     '<tr>',
     stat('Pieces made', int(digest.production), tgt),
-    stat('Availability', pct(digest.availability), `runtime ${dur(digest.runningMs)}`),
+    stat('Availability', pct(digest.availability), byHand ? 'not measured' : `runtime ${dur(digest.runningMs)}`),
     '</tr><tr>',
-    stat('Downtime', dur(downtime), `idle ${dur(digest.idleMs)} · stopped ${dur(digest.stoppedMs)}`),
+    stat('Downtime', byHand && !downtime ? '—' : dur(downtime), byHand ? 'entered by hand' : `idle ${dur(digest.idleMs)} · stopped ${dur(digest.stoppedMs)}`),
     stat('Machines', String(digest.machines), `${digest.reporting} sent data${digest.offlineMs >= MIN ? ` · signal lost ${dur(digest.offlineMs)}` : ''}`),
     '</tr></table>',
     digest.sections.length ? [
@@ -299,9 +302,10 @@ export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: Workbo
       ...digest.sections.map((x) => `<tr><td style="${td}">${esc(x.name)}</td>`
         + `<td align="right" style="${td};font-weight:600">${x.production == null ? `<span style="color:#94a3b8">${noPieces(x)}</span>` : int(x.production)}</td>`
         + `<td align="right" style="${td};white-space:nowrap">${x.target == null ? '—' : `${int(x.target)} · ${pct(x.achievement)}`}</td>`
-        // Nothing measures the time of a section entered by hand: say so where its hours would be.
+        // Nothing measures the time of a section entered by hand: say so where its
+        // hours would be — beside the downtime typed in for it, when there is any.
         + (x.downtimeHours == null ? `<td align="right" colspan="2" style="${td};color:#94a3b8;white-space:nowrap">entered by hand</td></tr>`
-          : `<td align="right" style="${td}">${pct(x.availability)}</td><td align="right" style="${td};white-space:nowrap">${x.downtimeHours} h</td></tr>`)),
+          : `<td align="right" style="${td}">${x.byHand ? '<span style="color:#94a3b8;white-space:nowrap">by hand</span>' : pct(x.availability)}</td><td align="right" style="${td};white-space:nowrap">${x.downtimeHours} h</td></tr>`)),
       '</table>',
     ].join('') : '',
   ].join('');
