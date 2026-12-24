@@ -199,7 +199,8 @@ export const overview = asyncHandler(async (req, res) => {
     // Downtime = ALL non-productive time (idle + stopped + offline) — idle is
     // still reported separately as the breakdown.
     downtimeMs: wIdle + wStopped + wOffline,
-    availabilityPct: act.windowMs && wRows.length ? Math.round((wRunning / (act.windowMs * wRows.length)) * 100) : 0,
+    // Over the machines whose time is measured: a hand-entered one has none.
+    availabilityPct: act.windowMs && wRows.some((r) => !r.manual) ? Math.round((wRunning / (act.windowMs * wRows.filter((r) => !r.manual).length)) * 100) : 0,
     oee: null,
   };
 
@@ -273,6 +274,7 @@ export const rankings = asyncHandler(async (req, res) => {
   const act = await computeActivity(scope, fromD, toD);
 
   const rows = act.rows
+    .filter((r) => !r.manual)   // ranked by time, which nobody measures on a hand-entered machine
     .map((r) => ({
       code: r.code, name: r.name, type: r.type, status: r.status, live: r.live,
       production: r.production,

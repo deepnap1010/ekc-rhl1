@@ -105,8 +105,8 @@ export const PERMISSION_CATALOG: CatalogEntry[] = [
   } },
   { module: 'corrections', label: 'Error correction', actions: {
     view: 'Open Error Correction and read the book.',
-    create: 'Record what a machine really did over a period.',
-    delete: 'Revoke a correction.',
+    create: 'Record what a machine really did over a period, and add the production of machines entered by hand. Doing it from the Dashboard also needs Production → View.',
+    delete: 'Revoke a correction, or change production somebody else entered.',
   } },
 ];
 

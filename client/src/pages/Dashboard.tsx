@@ -22,6 +22,7 @@ import { dashboardApi, machineApi } from '../api/endpoints';
 import PageHeader from '../components/PageHeader';
 import GlobalFilters, { useGlobalWindow } from '../components/GlobalFilters';
 import ProductionVsTarget from '../components/ProductionVsTarget';
+import { AddProductionButton, ManualProductionModal, useCanAddProduction } from '../components/machine/ManualMachine';
 import { Donut, Legend } from '../components/charts';
 import { fmtNum, fmtDuration, fmtTime, prettyType } from '../lib/format';
 import { sumActivity } from '../lib/metrics';
@@ -112,6 +113,8 @@ export default function Dashboard() {
   const alerts = ov?.alerts || { total: 0, critical: 0, warning: 0, info: 0, byCategory: {} as Record<string, number> };
 
   const [prodHistory, setProdHistory] = useState(false);
+  const canAdd = useCanAddProduction();
+  const [adding, setAdding] = useState(false);
   // True while ProductionVsTarget has ONE machine's board open — the fleet
   // panels step aside for it (see the render below).
   const [machineBoardOpen, setMachineBoardOpen] = useState(false);
@@ -120,6 +123,9 @@ export default function Dashboard() {
   const [openMachineCode, setOpenMachineCode] = useState<string | null>(null);
   const onMachineOpen = (open: boolean, code?: string | null): void => { setMachineBoardOpen(open); setOpenMachineCode(open ? code ?? null : null); };
   const historyMachine = f.machineId || openMachineCode || undefined;
+  // The history lists counter advances. A machine entered by hand has none: the
+  // place of that button is where its production is typed in.
+  const byHand = (code?: string | null): boolean => !!code && allRows.some((r) => !!r.manual && r.code.toLowerCase() === code.toLowerCase());
 
   const selectedMachine = f.machineId
     ? (machineList || []).find((m) => (m.code || m.machineId) === f.machineId)
@@ -145,7 +151,10 @@ export default function Dashboard() {
 
   // Performance rankings — availability over the window (the only officially
   // derivable performance metric), computed from the SAME rows as everything else.
+  // A hand-entered machine has no runtime to be ranked by: it is not in the race,
+  // rather than last in it at 0%.
   const rankings = useMemo(() => allRows
+    .filter((r) => !r.manual)
     .map((r) => ({
       code: r.code,
       production: r.production,
@@ -184,7 +193,10 @@ export default function Dashboard() {
         {/* Shared filters — every figure on the page derives from this
             selection, and the Reports page shows the same one. */}
         <GlobalFilters modalSubtitle="Every figure on the dashboard uses this window"
-          extra={can('production', 'view') && (
+          extra={byHand(historyMachine) ? (
+            // Its own board, once open below, carries the same button.
+            canAdd && f.machineId && !machineBoardOpen && <span className="ml-auto"><AddProductionButton onClick={() => setAdding(true)} /></span>
+          ) : can('production', 'view') && (
             /* Every counter advance in this window, with its classification —
                and the place to correct one that was really a dry run. */
             <button onClick={() => setProdHistory(true)}
@@ -197,10 +209,13 @@ export default function Dashboard() {
           <ProductionHistoryModal from={fromISO} to={toISO} machineId={historyMachine}
             windowLabel={windowLabel} onClose={() => setProdHistory(false)} />
         )}
+        {adding && f.machineId && (
+          <ManualProductionModal code={f.machineId} name={scopeLabel} from={fromISO} to={toISO} onClose={() => setAdding(false)} />
+        )}
 
         {/* ── By group ────────────────────────────────────────────────────── */}
         <SectionHead icon={Boxes} title={f.machineId ? scopeLabel : 'Machine groups'}
-          sub={`${t.machines} machine${t.machines === 1 ? '' : 's'} · ${t.reported} reported data · ${windowLabel}${stale ? ' · updating…' : ''}`} />
+          sub={`${t.machines} machine${t.machines === 1 ? '' : 's'} · ${t.reported} reported data${t.manual ? ` · ${t.manual} entered by hand` : ''} · ${windowLabel}${stale ? ' · updating…' : ''}`} />
         {/* Production vs Target — the teammate-built board on this app's
             assignment engine: group cards → machines → full operator board,
             with its own window filter (per hour / per shift / today…). */}
@@ -211,8 +226,9 @@ export default function Dashboard() {
             Hidden while ONE machine's board is open above: a fleet donut
             directly under a single machine's figures reads as that machine's —
             39% availability under a board saying 2% is a contradiction, not
-            context. ── */}
-        {!machineBoardOpen && <div>
+            context. Hidden too when nothing here is measured: the page scoped
+            to a hand-entered machine has no time to split. ── */}
+        {!machineBoardOpen && !(t.manual > 0 && t.manual === t.machines) && <div>
           {/* Output & time split — production, runtime, idle, stopped, downtime */}
           <Panel title="Output & time split" subtitle={`how the fleet spent ${windowLabel}`} icon={Factory}>
             <div className="flex items-center gap-5 flex-wrap">
@@ -229,7 +245,8 @@ export default function Dashboard() {
                     </div>
                   </div>
                   <div className="text-[10px] text-steel text-right shrink-0">
-                    {t.reportedProduction} of {t.machines}<br />counters reporting
+                    {t.reportedProduction} of {t.machines - t.manual}<br />counters reporting
+                    {t.manual > 0 && <><br />+ {t.manual} entered by hand</>}
                   </div>
                 </div>
                 {observedMs === 0 ? (
@@ -249,7 +266,7 @@ export default function Dashboard() {
 
         {/* Performance rankings — fleet view only; click a row to select it */}
         {!f.machineId && rankings.length > 0 && (
-          <div className="grid lg:grid-cols-2 gap-5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <RankPanel title="Top performers" icon={Trophy} color={TEAL} rows={top10}
               onPick={(code) => f.set({ machineId: code })} />
             <RankPanel title="Needs attention" icon={TrendingDown} color={RED} rows={bottom10}
@@ -266,7 +283,9 @@ export default function Dashboard() {
             {selectedMachine?.type && <span className="pill bg-accent/10 text-accent !text-[10px]">{prettyType(selectedMachine.type)}</span>}
             <div className="ml-auto flex items-center gap-2">
               <Link to={`/machines/${f.machineId}`} className="text-xs text-accent hover:underline inline-flex items-center gap-1">Open machine <ArrowUpRight size={12} /></Link>
-              <Link to={`/machines/${f.machineId}?tab=history`} className="text-xs text-accent hover:underline inline-flex items-center gap-1">View history <ArrowUpRight size={12} /></Link>
+              {!byHand(f.machineId) && (
+                <Link to={`/machines/${f.machineId}?tab=history`} className="text-xs text-accent hover:underline inline-flex items-center gap-1">View history <ArrowUpRight size={12} /></Link>
+              )}
             </div>
           </div>
         )}

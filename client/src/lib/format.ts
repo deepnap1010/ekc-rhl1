@@ -15,6 +15,8 @@ export const STATUS: Record<string, StatusStyle> = {
   // Derived: last status was running/idle/stopped but nothing has been sent for
   // 10+ minutes — the signal from the machine's agent/network is gone.
   network: { label: 'Signal Lost', color: '#7C3AED', bg: 'rgba(124,58,237,0.10)' },
+  // Not a state: no collector, so nobody knows. Its production is typed in.
+  manual:  { label: 'Manual', color: '#64748B', bg: 'rgba(100,116,139,0.10)' },
 };
 
 // Collectors do not agree on spelling: "Stop" and "Stopped" are the same state

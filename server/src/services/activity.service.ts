@@ -25,7 +25,13 @@ export interface ActivityRow {
   code: string;
   name: string;
   type: string | null;
-  status: string;            // dominant state during the range
+  status: string;            // dominant state during the range — 'manual' on a row nobody measures
+  // A hand-made machine (POST /machines) with nothing recorded about it in
+  // this window: its pieces are typed in, a shift at a time, and its time is
+  // not measured by anybody. All four buckets are 0 because there is nothing
+  // to say, NOT because it stood still — so every surface that divides by
+  // time, ranks by it, or prints it leaves these rows out.
+  manual: boolean;
   live: boolean;             // machine actually sent data in the range
   readings: number;
   firstSeen: Date | null;
@@ -68,7 +74,7 @@ export interface ActivityResult {
   to: Date;                  // clipped to now — future time never counts
 }
 
-type LeanM = { _id: unknown; code?: string; machineId?: string; name?: string; machineName?: string; type?: string; machineType?: string };
+type LeanM = { _id: unknown; code?: string; machineId?: string; name?: string; machineName?: string; type?: string; machineType?: string; manual?: boolean; lastReadingAt?: Date | null };
 type TeleRow = {
   _id: string; readings: number; firstSeen: Date; lastSeen: Date;
   firstData?: Record<string, unknown>; lastData?: Record<string, unknown>;
@@ -242,7 +248,7 @@ export async function computeActivity(
   if (scope) conds.push(aliasMatch(scope));
   if (only && only.length) conds.push(aliasMatch(only));
   const machines = (await Machine.find(conds.length ? { $and: conds } : {})
-    .select({ code: 1, machineId: 1, name: 1, machineName: 1, type: 1, machineType: 1 })
+    .select({ code: 1, machineId: 1, name: 1, machineName: 1, type: 1, machineType: 1, manual: 1, lastReadingAt: 1 })
     .lean()) as LeanM[];
   const refs = [...new Set(machines.flatMap((m) => [m.code, m.machineId].filter(Boolean) as string[]))];
 
@@ -655,16 +661,25 @@ export async function computeActivity(
       buckets.sort((a, b) => b[1] - a[1]);
       status = buckets[0][0];
     }
+    // Hand-made, and nothing was heard from it in this window. Until a collector
+    // is wired up (lastReadingAt) that holds whatever the span log says: a code
+    // that was deleted and registered again by hand still owns the open span
+    // its dead collector left, and one old "offline" would otherwise put this
+    // machine on Signal Lost for good. Once a collector HAS reported, only a
+    // window with nothing recorded in it at all — the shifts from before it was
+    // wired — is still answered by hand.
+    const manual = !!m.manual && readings === 0 && (!m.lastReadingAt || !spans.length);
+    const timed = (ms: number): number => (manual ? 0 : ms);
     const prod = productionOf(t);
     const heat = t ? heatBy.get(t._id) : undefined;
     return {
       code: ref,
       name: m.name || m.machineName || ref,
       type: m.type || m.machineType || null,
-      status, live: readings > 0, readings,
+      status: manual ? 'manual' : status, manual, live: readings > 0, readings,
       firstSeen: t?.firstSeen || null, lastSeen: t?.lastSeen || null,
-      runningMs, idleMs: down.idle, stoppedMs: down.stopped, offlineMs: down.offline,
-      unaccountedMs: Math.max(0, windowMs - runningMs - down.idle - down.stopped - down.offline),
+      runningMs: timed(runningMs), idleMs: timed(down.idle), stoppedMs: timed(down.stopped), offlineMs: timed(down.offline),
+      unaccountedMs: timed(Math.max(0, windowMs - runningMs - down.idle - down.stopped - down.offline)),
       production: prod?.production ?? null,
       productionKey: prod?.key ?? null,
       productionFrom: null,
@@ -685,7 +700,7 @@ export async function computeActivity(
   // borrows. Raw series, not bins: edges live in the dips between bursts.
   await Promise.all(rows.map(async (row) => {
     const dc = derivedCounterFor(row.code);
-    if (!dc || row.production != null) return;
+    if (!dc || row.manual || row.production != null) return;   // hand-made: no signal, so no edges — and 0 would read as "made none"
     const evs = await derivedEvents([row.code], dc, fromD, new Date(endMs));
     row.production = evs.reduce((n, e) => n + e.made, 0);
     row.productionKey = dc.key;
@@ -784,15 +799,21 @@ async function applyCorrections(
     const es = row.firstSeen ? Math.max(new Date(row.firstSeen).getTime(), fromMs) : null;
     const ee = row.lastSeen ? Math.min(new Date(row.lastSeen).getTime() + ctx.binMs + GRACE_MS, endMs) : null;
     const hadRemainder = row.readings > 0 || row.offlineMs > 0;
+    // A hand-made machine measured nothing, so there is nothing of the engine's
+    // to take out before the typed pieces go in.
+    const measured = !row.manual || row.production != null;
     for (const c of list) {
       const o = overlapOf(c, fromMs, endMs);
       if (!o) continue;
-      const raw = (await computeActivity(scope, new Date(o.s), new Date(o.e), [row.code], { raw: true })).rows.find((r) => r.code === row.code);
+      const raw = !measured ? undefined
+        : (await computeActivity(scope, new Date(o.s), new Date(o.e), [row.code], { raw: true })).rows.find((r) => r.code === row.code);
       if (c.pieces != null) {
         const was = ctx.rawPiecesIn(row.code, o.s, o.e) ?? raw?.production ?? 0;
         row.production = Math.max(0, (row.production ?? 0) - was + piecesWithin(c, fromMs, endMs));
       }
-      const ts = timeSplitWithin(c, o.s, o.e);
+      // Pieces only for a hand-made machine: there is no signal on it, so a
+      // running or idle figure would be a guess counted as a measurement.
+      const ts = row.manual ? null : timeSplitWithin(c, o.s, o.e);
       if (ts) {
         row.runningMs -= raw?.runningMs ?? 0; row.idleMs -= raw?.idleMs ?? 0;
         row.stoppedMs -= raw?.stoppedMs ?? 0; row.offlineMs -= raw?.offlineMs ?? 0;
@@ -814,7 +835,7 @@ async function applyCorrections(
       }
       row.corrected = true;
     }
-    if (!row.corrected) continue;
+    if (!row.corrected || row.manual) continue;
     for (const k of ['runningMs', 'idleMs', 'stoppedMs', 'offlineMs'] as const) row[k] = Math.max(0, Math.round(row[k]));
     let excess = row.runningMs + row.idleMs + row.stoppedMs + row.offlineMs - windowMs;
     const order = ([...(['offlineMs', 'idleMs', 'stoppedMs', 'runningMs'] as const).filter((k) => !(fixed as Set<string>).has(k)), ...fixed]);

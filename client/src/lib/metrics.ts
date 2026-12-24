@@ -122,17 +122,18 @@ export function fmtAge(ms: number): string {
 // header can never disagree.
 export interface ActivitySum {
   machines: number; reported: number;
+  manual: number;                                                     // of those, entered by hand: pieces, and no time at all
   running: number; idle: number; stopped: number; offline: number;   // machine COUNTS by observed state
-  production: number; reportedProduction: number;                     // pcs (and how many machines reported a counter)
+  production: number; reportedProduction: number;                     // pcs, typed ones included (and how many machines reported a counter)
   avgTemp: number | null; reportedTemp: number;                       // degC, meaned over the machines that report one
   runningMs: number; idleMs: number; stoppedMs: number; offlineMs: number;
   downtimeMs: number;                                                 // idle + stopped (signal lost is NOT downtime)
-  availabilityPct: number;                                            // running time / (window x machines)
+  availabilityPct: number;                                            // running time / (window x machines whose time is measured)
 }
 
 export function sumActivity(rows: MachineActivityRow[], windowMs: number): ActivitySum {
   const s: ActivitySum = {
-    machines: rows.length, reported: 0, running: 0, idle: 0, stopped: 0, offline: 0,
+    machines: rows.length, reported: 0, manual: 0, running: 0, idle: 0, stopped: 0, offline: 0,
     production: 0, reportedProduction: 0,
     avgTemp: null, reportedTemp: 0,
     runningMs: 0, idleMs: 0, stoppedMs: 0, offlineMs: 0, downtimeMs: 0, availabilityPct: 0,
@@ -140,11 +141,12 @@ export function sumActivity(rows: MachineActivityRow[], windowMs: number): Activ
   let tempSum = 0;
   for (const r of rows) {
     if (r.live) s.reported += 1;
-    if (r.status === 'running') s.running += 1;
+    if (r.manual) s.manual += 1;
+    else if (r.status === 'running') s.running += 1;
     else if (r.status === 'idle') s.idle += 1;
     else if (r.status === 'stopped') s.stopped += 1;
     else s.offline += 1;
-    if (r.production != null) { s.production += r.production; s.reportedProduction += 1; }
+    if (r.production != null) { s.production += r.production; if (!r.manual) s.reportedProduction += 1; }
     // Temperature is a MEAN, never a sum — two furnaces at 620 C are a 620 C
     // line, not a 1240 C one. Machines with no probe are left out entirely so
     // they can't pull the family's average down.
@@ -156,6 +158,9 @@ export function sumActivity(rows: MachineActivityRow[], windowMs: number): Activ
   // doing, so folding it in would report a reporting outage as a production loss.
   // It stays visible as its own figure (s.offlineMs) next to this one.
   s.downtimeMs = s.idleMs + s.stoppedMs;
-  s.availabilityPct = windowMs && rows.length ? Math.round((s.runningMs / (windowMs * rows.length)) * 100) : 0;
+  // Divided by the machines whose time is known. A hand-entered one adds
+  // nothing on top and would only drag the figure down from below.
+  const timed = rows.length - s.manual;
+  s.availabilityPct = windowMs && timed ? Math.round((s.runningMs / (windowMs * timed)) * 100) : 0;
   return s;
 }

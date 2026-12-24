@@ -16,7 +16,7 @@ import { useAuthStore } from '../store/auth';
 import { AssignDiaModal, useDiaControl } from '../components/machine/AssignDia';
 import DiaTraceModal from '../components/machine/DiaTraceModal';
 import CorrectionModal from '../components/machine/CorrectionModal';
-import { AddMachineModal, ManualProductionModal, DeleteMachineModal } from '../components/machine/ManualMachine';
+import { AddMachineModal, ManualProductionModal, DeleteMachineModal, ShiftTimes, useCanAddProduction } from '../components/machine/ManualMachine';
 import { isFurnaceRef, temperatureNow } from '../lib/temperature';
 import { flowCompare } from '../lib/machineOrder';
 import { statusCounts, liveStatus, isStale, collectorNote, linkUnstable, liveRecent } from '../lib/machineStatus';
@@ -41,6 +41,7 @@ const STATUS_OPTIONS = [
   { value: 'stopped', label: 'Stopped' },
   { value: 'network', label: 'Signal Lost' },
   { value: 'offline', label: 'Offline' },
+  { value: 'manual', label: 'Manual' },
 ];
 
 const SORT_OPTIONS = [
@@ -74,7 +75,7 @@ function tallyActivity(rows: MachineActivityRow[]) {
     if (r.status === 'running') c.running += 1;
     else if (r.status === 'idle') c.idle += 1;
     else if (r.status === 'stopped') c.stopped += 1;
-    else c.offline += 1;
+    else if (!r.manual) c.offline += 1;
   }
   return c;
 }
@@ -187,6 +188,8 @@ export default function Machines() {
     // machines producing NOW put SPG02's three-day-old 49 above live counts.
     // It sinks with the no-metric machines instead.
     if (displayStatus(m) === 'network' || displayStatus(m) === 'offline') return -1;
+    // No register at all: the pieces typed in for the window are its headline.
+    if (displayStatus(m) === 'manual') return actBy.get(m.code || m.machineId || '')?.production ?? -1;
     const v = productionValue(paramsOf(m));
     return v != null ? v : (typeof m.totalOutput === 'number' ? m.totalOutput : -1);
   };
@@ -210,10 +213,11 @@ export default function Machines() {
 
 
   const q = search.trim().toLowerCase();
-  // Only machines that actually EXISTED in the range (sent data or had recorded
-  // spans) — a machine registered later must not pad the table with dashes.
+  // Only machines that actually EXISTED in the range (sent data, had recorded
+  // spans, or had production typed in) — a machine registered later must not
+  // pad the table with dashes.
   const rawRangeRows = actData?.data || [];
-  const activeRangeRows = rawRangeRows.filter((r) => r.live || r.runningMs + r.idleMs + r.stoppedMs + r.offlineMs > 0);
+  const activeRangeRows = rawRangeRows.filter((r) => r.live || r.runningMs + r.idleMs + r.stoppedMs + r.offlineMs > 0 || (r.manual && r.production != null));
   const inactiveInRange = rawRangeRows.length - activeRangeRows.length;
   const activityRows = activeRangeRows
     .filter((r) => status === 'all' || r.status === status)
@@ -387,7 +391,7 @@ export default function Machines() {
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-2">
                           <StatusPill status={r.status} />
-                          {r.corrected && (
+                          {r.corrected && !r.manual && (
                             <span className="pill bg-idle/10 text-idle !text-[9px]" title="A correction from the error-correction book overlaps this range">corrected</span>
                           )}
                           {r.live && (
@@ -405,7 +409,7 @@ export default function Machines() {
                             <div className="text-[10px] text-steel/80">{fmtTime(r.firstSeen)} → {fmtTime(r.lastSeen)}</div>
                           </>
                         ) : (
-                          <span className="text-steel">No data</span>
+                          <span className="text-steel">{r.manual ? 'entered by hand' : 'No data'}</span>
                         )}
                       </td>
                       {/* Production made WITHIN the range = counter delta (first→last reading) */}
@@ -430,10 +434,10 @@ export default function Machines() {
                       <td className="px-4 py-3 data text-xs text-primary">{r.stoppedMs >= 30_000 ? fmtDuration(r.stoppedMs) : '—'}</td>
                       <td className="px-4 py-3 text-right">
                         <Link
-                          to={`/machines/${r.code}?tab=history`}
+                          to={`/machines/${r.code}${r.manual ? '' : '?tab=history'}`}
                           className="text-[10px] text-accent/80 hover:text-accent font-medium inline-flex items-center gap-0.5 transition-colors"
                         >
-                          History <ArrowRight size={11} />
+                          {r.manual ? 'Open' : 'History'} <ArrowRight size={11} />
                         </Link>
                       </td>
                     </tr>
@@ -554,7 +558,13 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   // Any of its permissions opens the book; the modal itself knows which.
   const [correctOpen, setCorrectOpen] = useState(false);
   const canOf = useAuthStore((st) => st.can);
-  const isManual = !!machine.manual;
+  // Registered by hand, and still nothing but: once a collector has posted for
+  // it, it is a machine like any other and its card is an ordinary card.
+  const isManual = status === 'manual';
+  const canAddProduction = useCanAddProduction();
+  // …but a window from before that collector was still typed in, and has no
+  // time in it to show.
+  const handWindow = isManual || !!activity?.manual;
   // Only offered where it can actually work. Ingest upserts a document for
   // every id that posts, so deleting a machine that is still reporting brings
   // it straight back — the server refuses that, and the button does not
@@ -563,7 +573,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   // the server measures.
   const [deleteOpen, setDeleteOpen] = useState(false);
   const canRemove = canOf('machines', 'admin')
-    && (isManual || status === 'network' || !machine.lastReadingAt);
+    && (!!machine.manual || status === 'network' || !machine.lastReadingAt);
   const canWriteCorrection = canOf('corrections', 'create');
   const canCorrect = canWriteCorrection || canOf('corrections', 'view') || canOf('corrections', 'delete');
   const canSetDia = useDiaControl().any;   // assign now, or schedule — the modal knows which
@@ -610,7 +620,8 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   // to the generic "Signals Tracked · 356 unmapped raw signals" answers a
   // question nobody asked and hides the one that matters: this furnace is not
   // reporting a temperature. "—" says that; a signal count does not.
-  const furnace = isFurnaceRef(code);
+  // (One entered by hand has no probe: it is pieces, like every hand-entered one.)
+  const furnace = !isManual && isFurnaceRef(code);
   const liveTemp = furnace ? temperatureNow(params, code) : null;
   const headline: Headline | null = furnace
     ? {
@@ -640,7 +651,13 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   const counterNow = furnace ? null : productionValue(params);
   const madeToday = furnace ? null
     : activity?.production ?? (counterNow != null ? 0 : null);
-  const dayHero: Headline | null = madeToday == null ? null : {
+  const dayHero: Headline | null = handWindow ? {
+    label: `Production · ${winLabel}`,
+    value: activity?.production != null ? fmtNum(activity.production) : '—',
+    unit: activity?.production != null ? 'pcs' : undefined,
+    tone: activity?.production ? 'good' : 'neutral',
+    sub: activity?.production != null ? 'entered by hand' : 'nothing entered yet',
+  } : madeToday == null ? null : {
     label: `Production · ${winLabel}`,
     value: fmtNum(madeToday),
     unit: 'pcs',
@@ -673,7 +690,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
   const { data: cardStats } = useQuery({
     queryKey: ['machine-stats', statKey],
     queryFn: () => machineApi.stats(statKey).then((r) => r.data),
-    enabled: !!statKey,
+    enabled: !!statKey && !isManual,
     staleTime: 15000,
     refetchInterval: 20000,
   });
@@ -721,7 +738,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
           {/* The collector's own words for why it has nothing, when it sends
               them — otherwise a flapping "Stopped" is all the floor sees. */}
           <StatusPill status={status} title={blind ? blindWhy : (note.text || undefined)} />
-          <Freshness lastReadingAt={lastSeen} blind={blind} />
+          {!isManual && <Freshness lastReadingAt={lastSeen} blind={blind} />}
           {blind && (
             <div className="text-[10px] text-idle text-right max-w-[140px] leading-tight"
               title="The collector is sending, but it cannot see the machine">{blindWhy}</div>
@@ -762,7 +779,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
         <div className="min-w-0">
           <div className="text-[10px] uppercase tracking-wide text-steel flex items-center gap-1.5">
             {show.label}
-            {activity?.corrected && (
+            {activity?.corrected && !handWindow && (
               <span className="pill bg-idle/10 text-idle normal-case tracking-normal !text-[9px]" title="A correction from the error-correction book overlaps this window: part of these figures is what a person recorded, not what the machine sent">corrected</span>
             )}
           </div>
@@ -825,14 +842,17 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
       })()}
 
       {/* TODAY's breakdown: uptime, idle, stopped, and the downtime TOTAL
-          (idle + stopped). */}
+          (idle + stopped). A machine entered by hand has none of the four —
+          only the shift its pieces were entered for. */}
       <div className="mt-auto">
+      {handWindow ? <ShiftTimes from={dayFrom} to={dayTo} /> : (
       <div className="grid grid-cols-4 gap-1.5">
         <TimeStat label="Uptime" ms={activity?.runningMs} color={TEAL} />
         <TimeStat label="Idle" ms={activity?.idleMs} color={AMBER} />
         <TimeStat label="Stopped" ms={activity?.stoppedMs} color={RED} />
         <TimeStat label="Downtime" ms={activity ? activity.idleMs + activity.stoppedMs : undefined} color="#991B1B" />
       </div>
+      )}
       {/* The window the four tiles do NOT cover. Neither figure is the
           machine's fault and neither belongs in a tile, but a card whose
           numbers come to 91 of 196 minutes with nothing saying why is worse
@@ -855,16 +875,17 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
           a three-across card has room for, and the row used to run out through
           the card's edge instead. The time gives way first, as it always has. */}
       <div className="mt-2.5 pt-2.5 border-t border-line flex items-center justify-between text-[10px]">
-        <span className="text-steel/70 truncate">{fmtTime(lastSeen)}</span>
+        <span className="text-steel/70 truncate">{isManual ? 'entered by hand' : fmtTime(lastSeen)}</span>
         <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5 shrink-0 max-w-full pl-2">
-          <span
+          {/* The change log and the parameters are both read off the collector. */}
+          {!isManual && <span
             role="link" tabIndex={0}
             onClick={(e) => { e.preventDefault(); e.stopPropagation(); nav(`/machines/${id}?tab=history`); }}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); nav(`/machines/${id}?tab=history`); } }}
             className="inline-flex items-center gap-0.5 text-accent/80 font-medium group-hover:text-accent transition-colors cursor-pointer"
           >
             View History <ArrowRight size={11} className="transition-transform group-hover:translate-x-0.5" />
-          </span>
+          </span>}
           {/* A hand-made machine has nothing recorded to CORRECT — the entry
               IS the record. Same book underneath, but a form with one field,
               because runtime and idle are not things anybody can answer for a
@@ -880,11 +901,11 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
                 : (canWriteCorrection ? 'Correct what this machine really did over a period' : 'The error-correction book for this machine')}
             >
               {isManual
-                ? <><Hash size={11} /> Production</>
+                ? (canAddProduction ? <><PlusCircle size={11} /> Add production</> : <><Hash size={11} /> Entries</>)
                 : <><Wrench size={11} /> {canWriteCorrection ? 'Correct' : 'Corrections'}</>}
             </span>
           )}
-          <span
+          {!isManual && <span
             role="button" tabIndex={0}
             onClick={(e) => { e.preventDefault(); e.stopPropagation(); onParams(); }}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); onParams(); } }}
@@ -892,14 +913,14 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
             title="View parameters (opens here)"
           >
             <Eye size={11} /> Parameters
-          </span>
+          </span>}
           {canRemove && (
             <span
               role="button" tabIndex={0}
               onClick={(e) => { e.preventDefault(); e.stopPropagation(); setDeleteOpen(true); }}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); setDeleteOpen(true); } }}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-line text-steel hover:text-stopped hover:border-stopped/40 font-medium transition-colors cursor-pointer"
-              title={isManual
+              title={machine.manual
                 ? 'Remove this hand-made machine'
                 : 'Remove this machine — it has been silent long enough that nothing will re-create it'}
             >
@@ -917,7 +938,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
     {traceOpen && <DiaTraceModal code={String(code).toUpperCase()} onClose={() => setTraceOpen(false)} />}
     {correctOpen && (isManual
       ? <ManualProductionModal code={String(code)} name={String(customName || nameLabel || code)}
-          onClose={() => setCorrectOpen(false)} />
+          from={dayFrom} to={dayTo} onClose={() => setCorrectOpen(false)} />
       : <CorrectionModal code={String(code)} name={String(customName || nameLabel || code)}
           from={dayFrom || new Date(new Date().setHours(0, 0, 0, 0)).toISOString()} to={dayTo || new Date().toISOString()}
           onClose={() => setCorrectOpen(false)} />

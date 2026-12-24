@@ -14,6 +14,7 @@ import { ok, fail, created, asyncHandler } from '../utils/http.js';
 import { machineScope } from '../utils/scope.js';
 import { refMatch, refIn } from '../utils/machineRef.js';
 import { invalidateProductionReads } from '../utils/prodclass.js';
+import { userCan } from '../middleware/auth.js';
 import { PROD_STEP_PER_MIN } from '../services/activity.service.js';
 import type { AuthUser } from '../types/auth.js';
 
@@ -41,14 +42,16 @@ const parseD = (v: unknown): Date | null => {
   return Number.isNaN(d.getTime()) ? null : d;
 };
 
-/** The machine's code as the app uses it, if it exists and is in the caller's scope. */
-async function resolveMachine(user: AuthUser | undefined, raw: unknown): Promise<string | null> {
+/** The machine's code as the app uses it, if it exists and is in the caller's
+ *  scope — and whether it is one nobody's collector posts for. */
+async function resolveMachine(user: AuthUser | undefined, raw: unknown): Promise<{ ref: string; manual: boolean } | null> {
   const ref = String(raw ?? '').trim();
   if (!ref) return null;
   const scope = machineScope(user);
   if (scope && !refIn(scope, ref)) return null;
-  const m = await Machine.findOne({ $or: [{ code: refMatch(ref) }, { machineId: refMatch(ref) }] }).select({ code: 1, machineId: 1 }).lean();
-  return m ? String(m.code || m.machineId || ref) : null;
+  const m = await Machine.findOne({ $or: [{ code: refMatch(ref) }, { machineId: refMatch(ref) }] })
+    .select({ code: 1, machineId: 1, manual: 1, lastReadingAt: 1 }).lean();
+  return m ? { ref: String(m.code || m.machineId || ref), manual: !!m.manual && !m.lastReadingAt } : null;
 }
 
 // GET /corrections?machineId&from&to&revoked=1 — the book, newest first.
@@ -72,12 +75,22 @@ export const listCorrections = asyncHandler(async (req, res) => {
   return ok(res, rows);
 });
 
-// POST /corrections { machineRef, from, to, state?, pieces?, downtimeReason?, reason }
+// POST /corrections { machineRef, from, to, state?, pieces?, downtimeReason?, reason, replaces? }
+//
+// `replaces` names the entries this one takes the place of — the ones the
+// person was SHOWN. A hand-made machine's shift is entered more than once (20
+// pieces at eleven, 45 by the end), and "two corrections cannot overlap" meant
+// withdrawing the first by hand, a right the person typing need not have. The
+// old entry is withdrawn and the new one written in one step; it stays in the
+// book, marked, like any other. An entry nobody named still refuses the save:
+// two people entering the same shift at once must not overwrite each other
+// unseen.
 export const createCorrection = asyncHandler(async (req, res) => {
   const user = req.user as AuthUser | undefined;
   const b = req.body as Record<string, unknown>;
-  const machineRef = await resolveMachine(user, b.machineRef);
-  if (!machineRef) return fail(res, 404, 'Machine not found');
+  const machine = await resolveMachine(user, b.machineRef);
+  if (!machine) return fail(res, 404, 'Machine not found');
+  const machineRef = machine.ref;
   const from = parseD(b.from), to = parseD(b.to);
   if (!from || !to) return fail(res, 400, 'from and to must be valid dates');
   const now = Date.now();
@@ -109,30 +122,67 @@ export const createCorrection = asyncHandler(async (req, res) => {
     if (pieces > maxForPeriod) return fail(res, 400, `${pieces} pieces in that period is faster than any machine here runs — at most ${maxForPeriod} (${PROD_STEP_PER_MIN} a minute)`);
   }
   if (time === null && state === null && pieces === null) return fail(res, 400, 'Say how the period\'s time went, how many pieces it made, or both');
+  // Nothing on a hand-made machine measures its time, so nobody can say how it
+  // went; the engine would not read it (activity.service) and accepting it here
+  // would be a form that takes an answer and drops it.
+  if (machine.manual && (time !== null || state !== null)) {
+    return fail(res, 400, `${machineRef} is entered by hand — pieces only, no running, idle or stopped time is kept for it`);
+  }
+  const replaces = new Set((Array.isArray(b.replaces) ? b.replaces : []).slice(0, 50).map(String));
+  if (replaces.size && pieces === null) return fail(res, 400, 'An entry that replaces another has to say how many pieces were made');
   const reason = String(b.reason ?? '').trim();
   if (reason.length < 3 || reason.length > 200) return fail(res, 400, 'A reason of 3–200 characters is required');
   const hasDown = time ? time.idleMs + time.stoppedMs > 0 : state === 'idle' || state === 'stopped';
   const downtimeReason = hasDown ? String(b.downtimeReason ?? '').trim().slice(0, 60) : '';
   // Two corrections cannot both say what one hour was: revoke, then re-enter.
   const key = machineRef.toUpperCase();
+  const me = { id: String(user?._id || ''), name: user?.name || '' };
+  // How far an entry being replaced may reach: this one's own end, or — for a
+  // shift still running, which is entered up to "now" — the present, with the
+  // same slack the end itself gets. Two people's clocks differ by minutes.
+  const reach = to.getTime() > now - FUTURE_SLACK_MS ? now + 2 * FUTURE_SLACK_MS : to.getTime();
   const run = (inflight.get(key) ?? Promise.resolve()).then(async () => {
-    const clash = await MachineCorrection.findOne({ machineRef: refMatch(machineRef), revokedAt: null, from: { $lt: to }, to: { $gt: from } })
-      .select({ from: 1, to: 1 }).lean();
+    const over = await MachineCorrection.find({ machineRef: refMatch(machineRef), revokedAt: null, from: { $lt: to }, to: { $gt: from } })
+      .sort({ from: 1 }).lean();
+    // Only a pieces entry that lies inside this one can be replaced by it. One
+    // that says something about time, or reaches past this period, records
+    // more than this entry does, and dropping it would lose the rest.
+    const clash = over.find((c) => !replaces.has(String(c._id)) || c.time || c.state || c.pieces == null
+      || new Date(c.from).getTime() < from.getTime() || new Date(c.to).getTime() > reach);
     if (clash) return { clash };
-    const doc = await MachineCorrection.create({
-      machineRef, from, to, time, state: time ? null : state, pieces, downtimeReason, reason,
-      createdBy: { id: String(user?._id || ''), name: user?.name || '' }, createdAt: new Date(),
-      revokedAt: null, revokedBy: null, revokeReason: '',
-    });
-    return { doc };
+    // Correcting your own figure is part of entering it. Somebody else's is
+    // theirs, or belongs to whoever may withdraw entries.
+    const theirs = userCan(user, 'corrections', 'delete') ? undefined : over.find((c) => !me.id || c.createdBy?.id !== me.id);
+    if (theirs) return { theirs };
+    const ids = over.map((c) => c._id);
+    if (ids.length) {
+      await MachineCorrection.updateMany({ _id: { $in: ids }, revokedAt: null },
+        { $set: { revokedAt: new Date(), revokedBy: me, revokeReason: 'Replaced by a later entry' } });
+    }
+    try {
+      const doc = await MachineCorrection.create({
+        machineRef, from, to, time, state: time ? null : state, pieces, downtimeReason, reason,
+        createdBy: me, createdAt: new Date(),
+        revokedAt: null, revokedBy: null, revokeReason: '',
+      });
+      return { doc, replaced: over };
+    } catch (e) {
+      // The new entry did not land, so the old one still stands.
+      if (ids.length) await MachineCorrection.updateMany({ _id: { $in: ids } }, { $set: { revokedAt: null, revokedBy: null, revokeReason: '' } });
+      throw e;
+    }
   });
   inflight.set(key, run.catch(() => undefined));
   const result = await run;
   if ('clash' in result && result.clash) {
     return fail(res, 409, `Overlaps a correction from ${ist(new Date(result.clash.from))} to ${ist(new Date(result.clash.to))} — revoke that one first`);
   }
+  if ('theirs' in result && result.theirs) {
+    return fail(res, 403, `${result.theirs.createdBy?.name || 'Somebody else'} entered this period — only they, or someone allowed to withdraw entries, can change it`);
+  }
   if (!('doc' in result) || !result.doc) return fail(res, 500, 'Could not record the correction');
   invalidateProductionReads();   // every cached figure that overlaps the period is now wrong
+  for (const c of result.replaced) audit(user, 'correction.revoke', String(c._id), machineRef, c, { revokeReason: 'Replaced by a later entry', replacedBy: String(result.doc._id) });
   audit(user, 'correction.create', String(result.doc._id), machineRef, null, result.doc.toObject());
   return created(res, result.doc.toObject());
 });

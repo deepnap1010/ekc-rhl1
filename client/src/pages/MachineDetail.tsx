@@ -73,8 +73,14 @@ export default function MachineDetail() {
 
   const id = machine.machineId || machine.id || code;
   const lastSeenAt = live?.lastReadingAt || machine.lastSeenAt || machine.lastReadingAt;
+  // Registered by hand and never heard from: it has pieces and a shift, and
+  // nothing a collector would have told us. No change log, no downtime, no
+  // parameters — an empty History tab reads as a fault, not as "nobody measures it".
+  const byHand = !!machine.manual && !machine.lastReadingAt && !live?.lastReadingAt;
+  const shownTabs = byHand ? tabs.filter((t) => t.key !== 'history' && t.key !== 'downtime') : tabs;
+  const shown = shownTabs.some((t) => t.key === tab) ? tab : 'overview';
   // Same rule as the cards: 10+ min of silence shows Signal Lost, not a stale status.
-  const status = effectiveStatus({
+  const status = byHand ? 'manual' : effectiveStatus({
     status: live?.status || machine.status,
     lastReadingAt: lastSeenAt ? new Date(lastSeenAt).toISOString() : null,
     linkLastSilentAt: machine.linkLastSilentAt,
@@ -87,7 +93,7 @@ export default function MachineDetail() {
   const blind = linkUnstable(machine.linkLastSilentAt) && !liveRecent(machine.lastLiveReadingAt);
   const blindWhy = note.linkDown && note.text ? note.text : 'PLC unreachable';
   const title = cfg.displayName || machine.name || id;
-  const typeLabel = machine.type && machine.type !== 'UNKNOWN' ? prettyType(machine.type) : 'Unclassified';
+  const typeLabel = machine.type && machine.type !== 'UNKNOWN' ? prettyType(machine.type) : byHand ? 'Machine' : 'Unclassified';
 
   return (
     <div>
@@ -104,12 +110,12 @@ export default function MachineDetail() {
           <div className="min-w-0">
             <h1 className="text-xl font-bold text-primary truncate">{title}</h1>
             <p className="text-xs text-steel">
-              {cfg.stage || typeLabel}{cfg.plant ? ` · ${cfg.plant}` : ''} · {fmtNum(machine.telemetryCount || 0)} readings
+              {cfg.stage || typeLabel}{cfg.plant ? ` · ${cfg.plant}` : ''} · {byHand ? 'production entered by hand' : `${fmtNum(machine.telemetryCount || 0)} readings`}
             </p>
           </div>
           <div className="flex items-center gap-3">
             <DiaChip code={String(id)} />
-            <FreshnessPill lastSeenAt={lastSeenAt} blind={blind} />
+            {!byHand && <FreshnessPill lastSeenAt={lastSeenAt} blind={blind} />}
             <StatusPill status={status} title={blind ? blindWhy : (note.text || undefined)} />
           </div>
         </div>
@@ -118,9 +124,9 @@ export default function MachineDetail() {
       {/* Tabs + the Parameters module trigger */}
       <div className="border-b border-line bg-surface px-4 sm:px-6">
         <div className="flex gap-0 overflow-x-auto items-center">
-          {tabs.map((t) => (
+          {shownTabs.map((t) => (
             <button key={t.key} onClick={() => setTab(t.key)}
-              className={`flex items-center gap-1.5 px-4 py-3 text-sm transition-colors whitespace-nowrap ${tab === t.key ? 'tab-active' : 'tab-inactive'}`}>
+              className={`flex items-center gap-1.5 px-4 py-3 text-sm transition-colors whitespace-nowrap ${shown === t.key ? 'tab-active' : 'tab-inactive'}`}>
               <t.icon size={15} />{t.label}
             </button>
           ))}
@@ -130,26 +136,28 @@ export default function MachineDetail() {
               <Ruler size={14} /> Set dia
             </button>
           )}
-          <button onClick={() => setParamsOpen(true)}
-            className={`${canSetDia ? '' : 'ml-auto '}my-1.5 shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-accent/20 bg-accent/5 text-accent text-sm font-medium hover:bg-accent/10 transition-colors whitespace-nowrap`}>
-            <Cpu size={14} /> Parameters
-          </button>
+          {!byHand && (
+            <button onClick={() => setParamsOpen(true)}
+              className={`${canSetDia ? '' : 'ml-auto '}my-1.5 shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-accent/20 bg-accent/5 text-accent text-sm font-medium hover:bg-accent/10 transition-colors whitespace-nowrap`}>
+              <Cpu size={14} /> Parameters
+            </button>
+          )}
         </div>
       </div>
 
       <div className="px-4 sm:px-6 py-6">
-        {tab === 'overview'   && <MachineOverview key={`ov-${id}`} machine={machine} status={status} lastSeenAt={lastSeenAt} onTab={setTab} />}
-        {tab === 'history'   && <MachineTimeline key={`tl-${id}`} machine={machine} code={String(id)} />}
-        {tab === 'downtime'  && <DowntimeTab key={`dt-${id}`} code={id} />}
-        {tab === 'specs'     && <SpecsTab machine={machine} status={status} statusNote={note.text} lastSeenAt={lastSeenAt} />}
-        {tab === 'configure' && <ConfigurePanel key={`cf-${id}`} machine={machine} />}
+        {shown === 'overview'   && <MachineOverview key={`ov-${id}`} machine={machine} status={status} lastSeenAt={lastSeenAt} onTab={setTab} />}
+        {shown === 'history'   && <MachineTimeline key={`tl-${id}`} machine={machine} code={String(id)} />}
+        {shown === 'downtime'  && <DowntimeTab key={`dt-${id}`} code={id} />}
+        {shown === 'specs'     && <SpecsTab machine={machine} status={status} statusNote={note.text} lastSeenAt={lastSeenAt} />}
+        {shown === 'configure' && <ConfigurePanel key={`cf-${id}`} machine={machine} />}
       </div>
 
       {diaOpen && (
         <AssignDiaModal code={String(code || '').toUpperCase()} current={currentDia} onClose={() => setDiaOpen(false)} />
       )}
 
-      {paramsOpen && (
+      {paramsOpen && !byHand && (
         <ParametersModal machine={machine} code={String(id)} onClose={() => setParamsOpen(false)} />
       )}
     </div>
@@ -283,13 +291,17 @@ function SpecsTab({ machine, status, statusNote, lastSeenAt }: { machine: Machin
           <InfoRow label="Type" value={machine.type && machine.type !== 'UNKNOWN' ? prettyType(machine.type) : 'Unclassified'} />
           <InfoRow label="Status" value={<StatusPill status={status} title={statusNote || undefined} />} />
           <InfoRow label="Active" value={machine.isActive ? 'Yes' : 'No'} />
-          <InfoRow label="Freshness" value={<FreshnessPill lastSeenAt={lastSeenAt} />} />
           <InfoRow label="Registered" value={fmtTime(machine.registeredAt)} />
-          <InfoRow label="Last reading" value={fmtTime(machine.latest?.ts || lastSeenAt)} />
-          <InfoRow label="Readings logged" value={fmtNum(machine.telemetryCount || 0)} />
-          <InfoRow label="Live metrics" value={fmtNum(machine.latest?.namedCount || 0)} />
-          <InfoRow label="Raw registers" value={fmtNum(machine.registerCount || 0)} />
-          <InfoRow label="Sensor faults" value={fmtNum(machine.latest?.faultCount || 0)} />
+          {status === 'manual' ? <InfoRow label="Production" value="Entered by hand" /> : (
+            <>
+              <InfoRow label="Freshness" value={<FreshnessPill lastSeenAt={lastSeenAt} />} />
+              <InfoRow label="Last reading" value={fmtTime(machine.latest?.ts || lastSeenAt)} />
+              <InfoRow label="Readings logged" value={fmtNum(machine.telemetryCount || 0)} />
+              <InfoRow label="Live metrics" value={fmtNum(machine.latest?.namedCount || 0)} />
+              <InfoRow label="Raw registers" value={fmtNum(machine.registerCount || 0)} />
+              <InfoRow label="Sensor faults" value={fmtNum(machine.latest?.faultCount || 0)} />
+            </>
+          )}
         </div>
       </div>
     </div>

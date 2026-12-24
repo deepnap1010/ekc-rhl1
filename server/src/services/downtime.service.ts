@@ -9,6 +9,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { Machine } from '../models/Machine.js';
 import { DowntimeEvent } from '../models/DowntimeEvent.js';
+import { MachineEvent } from '../models/MachineEvent.js';
 import { SweepLock } from '../models/SweepLock.js';
 import { errMessage } from '../utils/http.js';
 import { ensureEventSeed, recordState, recordProduction, recordDerivedProduction } from './event.service.js';
@@ -163,6 +164,17 @@ async function evaluate(ref: string, state: State, now: Date, since?: Date | nul
   });
 }
 
+/** A machine entered by hand whose code once had a collector: what that one left
+ *  open — the stop, and the state behind it — has nobody to close it, and would
+ *  run on for good as the downtime of a machine that has none. It ended, at the
+ *  latest, when the machine was added by hand. */
+async function closeLeftOpen(ref: string, added: Date): Promise<void> {
+  const endedAt = { $max: ['$startedAt', added] };
+  const end = [{ $set: { endedAt, durationMs: { $subtract: [endedAt, '$startedAt'] } } }];
+  await DowntimeEvent.updateMany({ machineId: ref, endedAt: null }, end);
+  await MachineEvent.updateMany({ machineId: ref, kind: 'state', endedAt: null }, end);
+}
+
 // Reentrancy guard: a sweep that outlasts SWEEP_MS (slow Atlas round trips at
 // scale) must not overlap the next tick — overlapping sweeps could double-write
 // production events and open duplicate state sessions.
@@ -199,7 +211,10 @@ export async function sweepDowntime(): Promise<void> {
       // about its time, so nothing is recorded about its time. The guard lifts
       // by itself the day a collector is wired to it and readings start
       // arriving, without anybody remembering to come back here.
-      if ((m as { manual?: boolean }).manual && !m.lastReadingAt) continue;
+      if ((m as { manual?: boolean }).manual && !m.lastReadingAt) {
+        await closeLeftOpen(ref, (m as { createdAt?: Date }).createdAt ?? now);
+        continue;
+      }
       // The short-idle rule is applied ONCE, here, and both writers below are
       // fed its answer. The engine's standing promise is that downtime_reports
       // and machine_events come from one transition detector; deciding this

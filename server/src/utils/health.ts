@@ -107,7 +107,7 @@ export function freshness(lastSeenAt?: string | Date | null, offlineMs = 120_000
   return age <= offlineMs ? 'live' : 'offline';
 }
 
-interface MachineLike { status?: string | null; lastSeenAt?: string | Date | null; }
+interface MachineLike { status?: string | null; lastSeenAt?: string | Date | null; lastReadingAt?: string | Date | null; manual?: boolean; }
 
 // Full machine health: reading alerts + staleness, a 0–100 score, and a status.
 export function machineHealth(
@@ -118,8 +118,11 @@ export function machineHealth(
 ): HealthResult {
   const alerts = evaluateReading(data, profile);
   const fresh = freshness(machine.lastSeenAt, offlineMs);
+  // A machine registered by hand has no collector to go quiet. "Offline — not
+  // reporting" about it is an alert nobody can clear and nothing is wrong with.
+  const silent = fresh === 'offline' && !(machine.manual && !machine.lastReadingAt);
 
-  if (fresh === 'offline') {
+  if (silent) {
     if (normalizeStatus(machine.status) === 'running') {
       alerts.unshift(mk('__stale', 'warning', null, 'Marked running but no recent telemetry (stale)', 'stale'));
     } else {
@@ -130,7 +133,7 @@ export function machineHealth(
   const critical = alerts.filter((a) => isCrit(a.severity)).length;
   const warning = alerts.filter((a) => a.severity === 'warning').length;
   const score = Math.max(0, Math.min(100, 100 - critical * 25 - warning * 8));
-  const status = critical > 0 ? 'critical' : warning > 0 ? 'warning' : fresh === 'offline' ? 'offline' : 'healthy';
+  const status = critical > 0 ? 'critical' : warning > 0 ? 'warning' : silent ? 'offline' : 'healthy';
 
   return { alerts, score, status, freshness: fresh, counts: { critical, warning, total: alerts.length } };
 }

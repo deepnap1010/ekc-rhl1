@@ -12,7 +12,9 @@
 // the SAME period, nothing on the review copy, nothing twice); the screens'
 // endpoints; that Export Excel still downloads exactly as before; and that
 // the workbook — the download and the email's summary alike — files a machine
-// under the group an admin saved for it, not only under what its code spells.
+// under the group an admin saved for it, not only under what its code spells;
+// and a machine entered by hand: who may type its pieces and who may change
+// them, and that no figure anywhere gives it a time nobody measured.
 import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
@@ -389,9 +391,9 @@ await svc.runDueReportMails();
 check(relay.got.length === 0, 'a paused schedule sends nothing');
 
 // ── 6 · the screens' endpoints ───────────────────────────────────────────────
-function call(fn: any, opts: { query?: any; params?: any; body?: any } = {}): Promise<any> {
+function call(fn: any, opts: { query?: any; params?: any; body?: any; user?: any } = {}): Promise<any> {
   return new Promise((resolve, reject) => {
-    const req = { query: opts.query || {}, body: opts.body || {}, params: opts.params || {}, user: { _id: 'u1', name: 'Admin', email: 'admin@ekc.test', isSuperAdmin: true } } as any;
+    const req = { query: opts.query || {}, body: opts.body || {}, params: opts.params || {}, user: opts.user || { _id: 'u1', name: 'Admin', email: 'admin@ekc.test', isSuperAdmin: true } } as any;
     const res = {
       code: 200,
       status(c: number) { this.code = c; return this; },
@@ -535,6 +537,137 @@ check(after.machines === `SPG05=Cell 1 | CNC01=Cell 1 | CNCLATHE04=${CNC} | CNC0
 for (const g of [card, second]) await call(groupsCtl.deleteMachineGroup, { params: { id: String(g._id) } });
 after = await filing();
 check(after.machines === before.machines && after.matrix === before.matrix, 'the groups deleted: back under what the codes spell');
+
+// ── 9 · a machine entered by hand ────────────────────────────────────────────
+// Added from the screen, no collector on it. Its pieces are typed in, a shift
+// at a time; its time is measured by nobody. So it has pieces and a shift, and
+// no runtime, idle, stopped, downtime or availability — not even as a zero.
+const { createCorrection } = await import('../src/controllers/corrections.controller.js');
+const { MachineCorrection } = await import('../src/models/MachineCorrection.js');
+const { DowntimeEvent } = await import('../src/models/DowntimeEvent.js');
+const { computeActivity } = await import('../src/services/activity.service.js');
+const { getFleetSnapshot } = await import('../src/services/fleet.service.js');
+const { sweepDowntime } = await import('../src/services/downtime.service.js');
+const { listAlerts } = await import('../src/controllers/alerts.controller.js');
+const { MachineEvent } = await import('../src/models/MachineEvent.js');
+const PC = 'CUTTINGMACHINE09';
+const shiftName = shiftWin.label.split(' · ')[0];
+const quarter = new Date(+shiftWin.from + 2 * HOUR), halfway = new Date(+shiftWin.from + 4 * HOUR);
+const person = (id: string, name: string, corrections: string[]): any => ({ _id: id, name, role: { permissions: { machines: ['view'], corrections } } });
+const ravi = person('op1', 'Ravi', ['create']), sunil = person('op2', 'Sunil', ['create']);
+const boss = person('sup', 'Supervisor', ['view', 'create', 'delete']), viewer = person('v1', 'Viewer', []);
+const book = (machines?: string[]): ReturnType<typeof buildWorkbook> => buildWorkbook({ from: shiftWin.from, to: shiftWin.to, machines, user: { isSuperAdmin: true, name: 'Admin' } });
+const without = (await book()).digest;
+
+// A machine of that code was on the system once: it was taken off, and the
+// readings and the open stop its collector left behind are still in the record.
+const longAgo = new Date(+shiftWin.from - 72 * HOUR);
+await Telemetry.collection.insertOne({ machineId: PC, timestamp: longAgo, receivedAt: longAgo, status: 'running', data: { production_count: 900, status: 'running' } } as any);
+const left = await DowntimeEvent.create({ machineId: PC, type: 'stopped', startedAt: longAgo, endedAt: null });
+const leftState = await MachineEvent.create({ machineId: PC, kind: 'state', state: 'stopped', startedAt: longAgo, endedAt: null });
+await call(groupsCtl.createMachine, { body: { code: PC, name: 'PC09' } });
+const addedAt = new Date(+shiftWin.from - 48 * HOUR);   // …a day after that, and two before the shift looked at below
+await Machine.collection.updateOne({ code: PC }, { $set: { createdAt: addedAt } });
+check((await call(groupsCtl.listMachineLabels)).some((l: any) => l.machineRef === PC && l.displayName === 'PC09'), 'the name typed when adding a machine is the name every screen shows');
+
+const rowOf = async (from = shiftWin.from, to = shiftWin.to): Promise<any> => (await computeActivity(null, from, to)).rows.find((r) => r.code === PC);
+const noTime = (r: any): boolean => r.runningMs === 0 && r.idleMs === 0 && r.stoppedMs === 0 && r.offlineMs === 0 && !r.unaccountedMs;
+const shiftOf = async (user: any, from = shiftWin.from, to = shiftWin.to): Promise<any> => {
+  const h = await call(groupsCtl.machineHourly, { params: { code: PC }, query: { from: from.toISOString(), to: to.toISOString() }, user });
+  if (h.manual !== true || h.hours.length || h.shifts.length !== 1) throw new Error(`expected one shift: ${JSON.stringify(h)}`);
+  return h.shifts[0];
+};
+const enter = (user: any, pieces: number | null, o: { to?: Date; replaces?: string[]; time?: unknown } = {}): Promise<any> => call(createCorrection, { user,
+  body: { machineRef: PC, from: shiftWin.from.toISOString(), to: (o.to || shiftWin.to).toISOString(), time: o.time ?? null, pieces, reason: 'Hand-entered production', replaces: o.replaces } });
+
+let hand = await rowOf();
+check(hand.manual === true && hand.status === 'manual' && hand.production === null && noTime(hand),
+  'nothing entered: "manual", no pieces and no time — whatever a dead collector of the same code left open');
+let one = await shiftOf(ravi);
+const unfilled = svc.composeEmail(s1 as any, shiftWin, (await book([PC])).digest, { file: 'x.xlsx', attached: true, tooBig: false, sentAt: due, shifts: SHIFTS });
+check([unfilled.text, unfilled.html].every((m) => /nothing entered/.test(m) && !/no counter/.test(m)), 'an email sent before anybody typed says "nothing entered", not "no counter"');
+check(one.name === shiftName && +new Date(one.from) === +shiftWin.from && +new Date(one.to) === +shiftWin.to && one.pieces === null && one.upTo === null && one.entries.length === 0,
+  `it answers with the shift itself — ${one.name}, its own hours, nothing entered`);
+const listed = (await call(groupsCtl.listMachines, { query: { limit: '200' } })).find((m: any) => m.code === PC);
+const opened = await call(groupsCtl.getMachine, { params: { code: PC } });
+check(listed.manual === true && !listed.lastReadingAt && !Object.keys(listed.latestData).length && opened.manual === true && !opened.lastReadingAt && !opened.lastSeenAt && opened.telemetryCount === 0,
+  'neither the list nor its own page shows the old machine\'s readings as its own');
+check(opened.id === PC && opened.machineId === PC, 'its page goes by its code — a dia set on it is found there');
+const inFleet = (await getFleetSnapshot()).find((m) => m.machineId === PC);
+check(inFleet?.status === 'manual' && inFleet.health.alerts.length === 0, 'and no "offline — not reporting" alert is raised about it');
+const alerting = await call(listAlerts, { query: {} });
+check(alerting.machines.length > 0 && !alerting.machines.some((m: any) => m.machineId === PC) && !alerting.alerts.some((a: any) => a.machineId === PC), 'the Alerts page gives it no health score either — nothing measures it');
+
+// Typed at eleven, and again at the end of the shift.
+const first = await enter(ravi, 20, { to: halfway });
+one = await shiftOf(ravi);
+check(one.pieces === 20 && +new Date(one.upTo) === +halfway && one.entries.length === 1 && one.entries[0].mine === true && one.entries[0].by === 'Ravi', '20 pieces typed mid-shift: the shift says 20, up to the hour they were typed');
+const seen = await shiftOf(viewer);
+check(seen.pieces === 20 && !('entries' in seen), 'who may only look sees the figure, not the entries behind it');
+check(/409: Overlaps a correction/.test(await err(enter(ravi, 45))), 'a second figure that does not name the first is refused — nobody\'s entry is overwritten unseen');
+const second45 = await enter(ravi, 45, { replaces: [String(first._id)] });
+const old = await MachineCorrection.findById(first._id).lean();
+one = await shiftOf(ravi);
+check(one.pieces === 45 && one.entries.length === 1 && +new Date(one.upTo) === +shiftWin.to && !!old?.revokedAt && old.revokedBy?.name === 'Ravi' && /Replaced/.test(old.revokeReason || ''),
+  'naming it, 45 takes its place — 45 and not 65 — with only the right to add; the 20 stays in the book, marked');
+hand = await rowOf();
+check(hand.production === 45 && hand.manual === true && hand.live === false && noTime(hand), 'the dashboard\'s row: 45 pieces, still no time');
+
+// Whose figure it is.
+check(/403: Ravi entered this period/.test(await err(enter(sunil, 5, { replaces: [String(second45._id)] }))) && (await shiftOf(ravi)).pieces === 45, 'another operator cannot change Ravi\'s figure');
+check((await shiftOf(sunil)).entries[0].mine === false, '…and is told beforehand that it is not theirs');
+const byBoss = await enter(boss, 44, { replaces: [String(second45._id)] });
+check((await shiftOf(ravi)).pieces === 44, 'whoever may withdraw entries can');
+check(/409/.test(await err(enter(ravi, 50, { replaces: [String(second45._id)] }))) && !(await MachineCorrection.findById(byBoss._id).lean())?.revokedAt, 'a save made against a figure that has changed since is refused, and drops nothing');
+check(/400: .*entered by hand/.test(await err(enter(boss, 44, { replaces: [String(byBoss._id)], time: { runningMs: HOUR, idleMs: 0, stoppedMs: 0 } }))), 'a running time typed for it is refused');
+const none = await enter(boss, 0, { replaces: [String(byBoss._id)] });
+hand = await rowOf();
+check((await shiftOf(ravi)).pieces === 0 && hand.production === 0, 'zero is an answer: "made none" is not "nothing entered"');
+const perShift = sheetRows((await book([PC])).book, 'PER SHIFT');
+const dayCols = Object.entries(perShift.find((r) => r.B === 'SHIFT') || {}).filter(([, v]) => /^\d+$/.test(v)).map(([k]) => k);
+const printed = perShift.filter((r) => r.A === 'PC09').map((r) => `${r.B} "${dayCols.map((k) => r[k] || '').join('')}"`);
+check(dayCols.length > 0 && printed.length === SHIFTS.length && printed.every((p) => p === `${p.split(' "')[0]} "${p.startsWith(shiftName) ? '0' : ''}"`),
+  `the workbook keeps them apart too: 0 where 0 was typed, blank for the shifts nobody typed in (${printed.join(', ')})`);
+await enter(boss, 45, { replaces: [String(none._id)] });
+
+// A window that cuts the shift gets its share, and every surface the same share.
+const cut = await shiftOf(ravi, quarter, halfway), cutRow = await rowOf(quarter, halfway);
+check(cut.pieces === 45 && cut.inWindow === cutRow.production && cut.inWindow >= 10 && cut.inWindow <= 13 && noTime(cutRow), `two of the shift's eight hours: ${cut.inWindow} of the 45, on the tile and in the total alike`);
+
+// The workbook and the email.
+const { book: withHand, digest } = await book();
+const machineRows = sheetRows(withHand, 'Machines');
+const heads = machineRows.find((r) => r.B === 'Code') || {};
+const cell = (code: string, title: string): string => (machineRows.find((r) => r.B === code) || {})[Object.keys(heads).find((k) => heads[k] === title) || ''] || '';
+const TIMES = Object.values(heads).filter((x) => /^(runtime|idle|stopped|signal lost|availability|downtime|mtbf|mttr|down events)/i.test(x));
+check(cell(PC, 'Status now') === 'Manual' && cell(PC, 'Production') === '45' && TIMES.length >= 5 && TIMES.every((x) => cell(PC, x) === '') && TIMES.some((x) => cell('SPG05', x) !== ''),
+  `Machines sheet: 45 pieces, and blank under ${TIMES.join(', ')}`);
+check(digest.production === without.production + 45 && digest.machines === without.machines + 1 && digest.availability === without.availability && digest.downtimeMs === without.downtimeMs
+  && digest.offlineMs === without.offlineMs && digest.openNow === without.openNow && digest.downtimeEvents === without.downtimeEvents,
+  `the plant's total gains its 45 pieces; availability stays ${digest.availability}, and no downtime is added`);
+const itsSection = digest.sections.find((s) => s.production === 45);
+check(itsSection?.downtimeHours === null && itsSection.availability === null, `its section (${itsSection?.name}) has pieces, and no hours`);
+relay.got.length = 0;
+await ReportSchedule.updateOne({ _id: s1._id }, { $set: { enabled: true, nextRunAt: new Date(due) } });
+await svc.runDueReportMails();
+const mailed = relay.got[0] ? bytes(leaves(relay.got[0].data).find((p) => /text\/html/i.test(p.headers)) as Leaf).toString() : '';
+check(relay.got.length === 1 && mailed.includes(String(itsSection?.name)) && /by hand/i.test(mailed), 'the email counts it, and says it is entered by hand');
+
+// The sweep opens nothing for it, and closes what its old collector left open.
+await sweepDowntime();
+const closed = [await DowntimeEvent.findById(left._id).lean(), await MachineEvent.findById(leftState._id).lean()];
+check(closed.every((c) => +new Date(c!.endedAt as Date) === +addedAt && c!.durationMs === 24 * HOUR)
+  && !(await DowntimeEvent.exists({ machineId: PC, endedAt: null })) && !(await MachineEvent.exists({ machineId: PC, kind: 'state', endedAt: null })),
+  'the stop left open by the old collector ends the day the machine was added by hand, and no new one is opened');
+
+// A collector is fitted at last: from then on it is measured like any other,
+// and the shifts from before it are still what was typed.
+const wired = new Date(Date.now() - 2 * MIN);
+await Telemetry.collection.insertOne({ machineId: PC, timestamp: wired, receivedAt: wired, status: 'running', data: { production_count: 7, status: 'running' } } as any);
+await Machine.updateOne({ code: PC }, { $set: { lastReadingAt: wired, status: 'running' } });
+const sinceWired = await rowOf(new Date(+wired - 10 * MIN), new Date());
+hand = await rowOf(quarter, halfway);
+check(sinceWired.manual === false && sinceWired.live === true && hand.manual === true && hand.production === cut.inWindow, 'once a collector reports, its windows are measured — and the earlier shifts stay as typed');
 
 await mongoose.disconnect();
 await mem.stop();

@@ -207,7 +207,8 @@ export interface WorkbookDigest {
   offlineMs: number;
   downtimeEvents: number;
   openNow: number;
-  sections: { name: string; machines: number; production: number | null; target: number | null; achievement: number | null; availability: number | null; downtimeHours: number }[];
+  /** `downtimeHours` null = every machine of the section is entered by hand. */
+  sections: { name: string; machines: number; production: number | null; target: number | null; achievement: number | null; availability: number | null; downtimeHours: number | null }[];
 }
 
 export const exportWorkbook = asyncHandler(async (req, res) => {
@@ -279,13 +280,18 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const ids = [...new Set(codes.flatMap(refCandidates))];
   const windowMs = act.windowMs;
   const fromMs = from.getTime(); const toMs = act.to.getTime();
+  // Machines whose pieces are typed in, a shift at a time. Nothing measures
+  // their time, so every hours column is blank on their rows — a 0 there would
+  // say they never stopped — and they are not in what availability divides by.
+  const byHand = new Set(rows.filter((r) => r.manual).flatMap((r) => refCandidates(r.code)).map((c) => c.toUpperCase()));
+  const measured = (list: ActivityRow[]): ActivityRow[] => list.filter((r) => !r.manual);
 
   const shifts = await loadShifts();
   const spanFilter = { machineId: { $in: ids }, startedAt: { $lte: act.to }, $or: [{ endedAt: null }, { endedAt: { $gte: from } }] };
   const [labels, docs, current, spansAll, spans, prodEvents, prodCfg, targets, plant, askCfg] = await Promise.all([
     MachineLabel.find({}).select({ machineRef: 1, displayName: 1 }).lean(),
     Machine.find(codes.length ? { $or: [{ code: { $in: ids } }, { machineId: { $in: ids } }] } : { _id: null })
-      .select({ code: 1, machineId: 1, type: 1, status: 1, lastReadingAt: 1, lastSeenAt: 1 }).lean(),
+      .select({ code: 1, machineId: 1, type: 1, status: 1, manual: 1, lastReadingAt: 1, lastSeenAt: 1 }).lean(),
     MachineAssignment.find({ effectiveTo: null, machineRef: { $in: ids } }).select({ machineRef: 1, snapshot: 1 }).lean(),
     // Every span, for the aggregates (counts, open now, MTBF/MTTR) …
     DowntimeEvent.find(spanFilter).select({ machineId: 1, type: 1, startedAt: 1, endedAt: 1, reason: 1 }).maxTimeMS(30_000).lean(),
@@ -296,7 +302,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     getProdClassConfig(),
     // Targets exist per assignment; the engine caps a run at 92 days.
     to.getTime() - from.getTime() <= 92 * DAY_MS ? computeTargets(from, act.to, only ?? scope, 'assignment') : Promise.resolve(null),
-    computePlantReport(codes, from, act.to, tzMin, shifts),
+    computePlantReport(codes, from, act.to, tzMin, shifts, rows.filter((r) => r.manual).map((r) => r.code)),
     getDowntimeAskConfig(),
   ]);
 
@@ -309,6 +315,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const classOf = new Map(prodCfg.options.map((o) => [o.value, o]));
   const statusNow = (code: string): string => {
     const d = docOf.get(code.toUpperCase());
+    if (d?.manual && !d.lastReadingAt) return 'Manual';
     const seen = d?.lastReadingAt || d?.lastSeenAt;
     if (!seen || Date.now() - new Date(seen).getTime() > NETWORK_LOST_MS) return 'Signal lost';
     return normalizeStatus(d?.status) || '—';
@@ -384,7 +391,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   // down on exactly the machines with a flaky collector: one more span in the
   // divisor, and not one minute of it in the time being divided. The span log
   // on the 'Downtime events' sheet still lists them, under Type.
-  const downSpans = spansAll.filter((s) => s.type !== 'offline');
+  const downSpans = spansAll.filter((s) => s.type !== 'offline' && !byHand.has(s.machineId.toUpperCase()));
   const eventsBy = new Map<string, number>();
   for (const s of downSpans) eventsBy.set(s.machineId.toUpperCase(), (eventsBy.get(s.machineId.toUpperCase()) || 0) + 1);
   type TargetSum = { target: number; targetAdj: number; actual: number; assignedSec: number; downtimeSec: number; breakSec: number; operators: Set<string> };
@@ -409,7 +416,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   const runningMs = sum((r) => r.runningMs), idleMs = sum((r) => r.idleMs), stoppedMs = sum((r) => r.stoppedMs), offlineMs = sum((r) => r.offlineMs);
   const production = rows.reduce((n, r) => n + machineTotal(r.code, touched), 0);
   const counters = rows.filter((r) => r.production != null).length;
-  const availability = pct(runningMs, windowMs * rows.length);
+  const availability = pct(runningMs, windowMs * measured(rows).length);
   const openNow = downSpans.filter((s) => !s.endedAt).length;
   const noReasonMs = plant.rows.reduce((n, r) => n + (r.downtimeByReason[''] || 0), 0);
   const reasonedMs = plant.rows.reduce((n, r) => n + r.downtimeMs.idle + r.downtimeMs.stopped, 0);
@@ -425,12 +432,15 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     const has = sectionCounts(sec);
     const prod = has ? m.reduce((n, r) => n + machineTotal(r.code, touched), 0) : null;
     const asg = m.reduce((a, r) => { const x = machineAssigned(r.code, touched); return { pieces: a.pieces + x.pieces, target: a.target + x.target }; }, { pieces: 0, target: 0 });
+    const timed = measured(m);
+    const total = (f: (r: ActivityRow) => number): number | null => (timed.length ? timed.reduce((n, r) => n + f(r), 0) : null);
+    const delay = total((r) => delayHoursOf(r.code, touched));
     const g = { family: sec, machines: m.length, production: prod, target: has ? Math.round(asg.target) : null,
-      runningMs: m.reduce((n, r) => n + r.runningMs, 0), idleMs: m.reduce((n, r) => n + r.idleMs, 0), stoppedMs: m.reduce((n, r) => n + r.stoppedMs, 0), offlineMs: m.reduce((n, r) => n + r.offlineMs, 0),
-      delay: round2(m.reduce((n, r) => n + delayHoursOf(r.code, touched), 0)) };
+      runningMs: total((r) => r.runningMs), idleMs: total((r) => r.idleMs), stoppedMs: total((r) => r.stoppedMs), offlineMs: total((r) => r.offlineMs),
+      delay: delay == null ? null : round2(delay) };
     return { ...g, assigned: has ? asg.pieces : null, achieve: has ? pct(asg.pieces, asg.target) : null,
       avgDay: has ? fv(`{col:production}{row}/${avgDivisor}`, (prod || 0) / avgDivisor) : null, avgShift: has ? fv(`{col:avgDay}{row}/${nShifts}`, (prod || 0) / avgDivisor / nShifts) : null,
-      availability: pct(g.runningMs, windowMs * g.machines) } as Row;
+      availability: pct(g.runningMs ?? 0, windowMs * timed.length) } as Row;
   });
   const summary: Sheet = { name: 'Summary', blocks: [
     { title: `EKC SmartFactory — PRODUCTION REVIEW ${period}`, note: 'Pieces are confirmed counter steps (net of dry cycles, samples and other classified-away pieces), filed by production day and shift on the plant clock — the day runs from the first shift\'s start (07:00) to the next; Shift C belongs to the day it started. Targets exist only where a dia was assigned. A single-day Dashboard figure can differ from a month sheet by one counter bin at 07:00.',
@@ -494,6 +504,9 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
   // speaks for is a figure, however dark the machine was. A day outside the
   // window is blank too, unless it is one this month carried in (gridCell).
   const heard = (x: MachineDay | undefined): boolean => (x?.readings || 0) > 0 || !!x?.corrected;
+  /** A shift's pieces. A machine entered by hand has none for a shift nobody
+   *  typed in: blank there, where a counter that stood still says 0. */
+  const piecesIn = (r: ActivityRow, x: MachineDay | undefined, sh: string): number | null => x?.pieces[sh] ?? (r.manual ? null : 0);
   const dayVal = (x: MachineDay | undefined, d: string, v: number): number | null => (inWindow.has(d) && heard(x) ? v : null);
   /** A day column: the window's own days as counted figures, the days carried
    *  in from earlier this month plain and white beside them. */
@@ -501,7 +514,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     (!heard(x) ? null : inWindow.has(d) ? v : carriedIn.has(d) ? { v, style: 'calc' } : null);
   const matrixBlockHead = {
     title: `PRODUCTION ANALYSIS - MONTH ${period}`,
-    note: `Pieces per production day (${shifts[0]?.start || '07:00'} → ${shifts[0]?.start || '07:00'} next day, plant clock) · ${scopeText} · yellow = counted pieces in the selected window, white = a formula, or a day earlier this month carried into MONTHLY CUM. on the day pages but never into this sheet's TOTAL · ACHIEVE % = pieces made inside assigned hours ÷ required · working days: ${workingDays} (the AVG divisor) · blank = still to come, or no signal from the machine that day`,
+    note: `Pieces per production day (${shifts[0]?.start || '07:00'} → ${shifts[0]?.start || '07:00'} next day, plant clock) · ${scopeText} · yellow = counted pieces in the selected window, white = a formula, or a day earlier this month carried into MONTHLY CUM. on the day pages but never into this sheet's TOTAL · ACHIEVE % = pieces made inside assigned hours ÷ required · working days: ${workingDays} (the AVG divisor) · blank = still to come, or no signal from the machine that day${byHand.size ? ' (on a machine entered by hand: nothing entered)' : ''}`,
     bands: [{ label: 'M/C SECTION', span: 1 }, { label: 'DAILY PRODUCTION (pieces)', span: Math.max(1, days.length) }, { label: 'MONTH', span: 5 }, { label: 'PER SHIFT', span: shiftCols.length }, { label: 'AVERAGE', span: 2 }],
   };
   const matrixCols: Column[] = [
@@ -585,8 +598,9 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
       const row: Row = { name: nameOf(r.code), shift: sh };
       for (const d of days) {
         const x = mdAny(r.code, d);
-        const v = heard(x) ? x?.pieces[sh] || 0 : 0;
-        row[dayKey(d)] = gridCell(x, d, v);
+        const made = piecesIn(r, x, sh);
+        const v = heard(x) ? made || 0 : 0;
+        row[dayKey(d)] = made == null ? null : gridCell(x, d, v);
         if (!inWindow.has(d)) { if (carriedIn.has(d)) s.byDay[d] = v; continue; }
         s.byDay[d] = v; s.total += v;
         s.target += x?.target[sh] || 0; s.assigned += x?.assignedPieces[sh] || 0;
@@ -659,12 +673,12 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
       target: x && x.targetTotal > 0 ? Math.round(x.targetTotal) : null,
       assigned: x && x.targetTotal > 0 ? x.assignedTotal : null,
       pctNorm: has && x && x.targetTotal > 0 ? fv('IF({col:target}{row}>0,{col:assigned}{row}/{col:target}{row},"")', x.assignedTotal / x.targetTotal) : null,
-      delay: fv(delayFormula, round2(hrs.reduce((n, v) => n + v, 0))),
-      offH: hoursOf(x?.downtimeMs.offline || 0),
+      delay: r.manual ? null : fv(delayFormula, round2(hrs.reduce((n, v) => n + v, 0))),
+      offH: r.manual ? null : hoursOf(x?.downtimeMs.offline || 0),
       reasons: x?.reasonsText || '', status: withStatus ? statusNow(r.code) : '',
     };
-    shiftCols.forEach((s, si) => { row[`s${si}`] = has ? (x?.pieces[s] || 0) : null; });
-    hrs.forEach((h, ri) => { row[reasonKey(ri)] = h; });
+    shiftCols.forEach((s, si) => { row[`s${si}`] = has ? piecesIn(r, x, s) : null; });
+    hrs.forEach((h, ri) => { row[reasonKey(ri)] = r.manual ? null : h; });
     return row;
   };
   const pdwipColumns: Column[] = [
@@ -703,8 +717,9 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     const daily = m.reduce((n, r) => n + (md(r.code, reportDay || '')?.total || 0), 0);
     const cum = m.reduce((n, r) => n + cumTo(r.code, reportDay || ''), 0);
     const wd = new Set([...(prior?.rows || []).filter((x) => m.some((r) => r.code.toUpperCase() === x.code.toUpperCase()) && x.total > 0).map((x) => x.day), ...monthDays.filter((d) => m.some((r) => (md(r.code, d)?.total || 0) > 0))]).size;
-    return { section: sec, machines: m.length, daily: has ? daily : 'no piece counter', cum: has ? cum : null, wd: has ? wd : null, avg: has ? fv(`{col:cum}{row}/${mwd}`, cum / mwd) : null,
-      delayDay: round2(m.reduce((n, r) => n + delayHoursOf(r.code, reportDay ? [reportDay] : []), 0)), delayMonth: round2(m.reduce((n, r) => n + delayHoursOf(r.code, monthDays), 0)) };
+    const delay = (dayList: string[]): number | null => (measured(m).length ? round2(m.reduce((n, r) => n + delayHoursOf(r.code, dayList), 0)) : null);
+    return { section: sec, machines: m.length, daily: has ? daily : measured(m).length ? 'no piece counter' : 'nothing entered', cum: has ? cum : null, wd: has ? wd : null, avg: has ? fv(`{col:cum}{row}/${mwd}`, cum / mwd) : null,
+      delayDay: delay(reportDay ? [reportDay] : []), delayMonth: delay(monthDays) };
   });
   const statTotal = (c: string): number => sectionStats.reduce((n, r) => n + num(r[c]), 0);
   const report: Sheet = { name: 'PDWIP', landscape: true, blocks: reportDay ? [
@@ -741,7 +756,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
 
   // ═══ 6 · Machines ═══════════════════════════════════════════════════════
   const machines: Sheet = { name: 'Machines', blocks: [{
-    note: 'Production and target from the plant grid (the same figures as PRODUCTION ANALYSIS); runtime, idle, stopped and signal lost from the activity engine; downtime events from the span log.',
+    note: `Production and target from the plant grid (the same figures as PRODUCTION ANALYSIS); runtime, idle, stopped and signal lost from the activity engine; downtime events from the span log.${byHand.size ? ' A machine marked "manual" has its pieces entered by hand for each shift; nothing measures its time, so those columns are blank.' : ''}`,
     columns: [
     { header: 'Machine', key: 'name', width: 18 }, { header: 'Code', key: 'code', width: 22 }, { header: 'Section', key: 'family', width: 26 }, { header: 'Type', key: 'type', width: 14 },
     { header: 'Status now', key: 'now', width: 12 }, { header: 'State in window', key: 'state', width: 14 }, { header: 'Sent data', key: 'live', width: 10 }, { header: 'Readings', key: 'readings', fmt: 'int' },
@@ -759,9 +774,11 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     return {
       name: nameOf(r.code), code: r.code, family: sectionOf(r.code), type: r.type || '', now: statusNow(r.code), state: r.status === 'offline' ? 'signal lost' : r.status,
       live: r.live, readings: r.readings, firstSeen: r.firstSeen ? new Date(r.firstSeen) : null, lastSeen: r.lastSeen ? new Date(r.lastSeen) : null,
-      production: has ? machineTotal(r.code, touched) : null, counter: r.productionFrom ? `from ${nameOf(r.productionFrom)}` : (r.productionKey || ''),
-      runningMs: r.runningMs, idleMs: r.idleMs, stoppedMs: r.stoppedMs, offlineMs: r.offlineMs, availability: pct(r.runningMs, windowMs),
-      events: ev, mtbf: ev ? r.runningMs / ev : null, mttr: ev ? downOf(r) / ev : null,
+      production: has ? machineTotal(r.code, touched) : null, counter: r.manual ? 'entered by hand' : r.productionFrom ? `from ${nameOf(r.productionFrom)}` : (r.productionKey || ''),
+      ...(r.manual ? {} : {
+        runningMs: r.runningMs, idleMs: r.idleMs, stoppedMs: r.stoppedMs, offlineMs: r.offlineMs, availability: pct(r.runningMs, windowMs),
+        events: ev, mtbf: ev ? r.runningMs / ev : null, mttr: ev ? downOf(r) / ev : null,
+      }),
       dia: dia?.diaName || '', stage: dia?.stageName || '', cycle: dia?.processingSec ?? null,
       target: has && asg.target > 0 ? Math.round(asg.target) : null, assigned: has && asg.target > 0 ? asg.pieces : null, achievement: has ? pct(asg.pieces, asg.target) : null,
     };
@@ -961,7 +978,7 @@ export async function buildWorkbook(q: WorkbookRequest): Promise<{ book: Buffer;
     sections: sectionRows.map((r) => ({
       name: String(r.family), machines: numOrNull(r.machines) ?? 0, production: numOrNull(r.production),
       target: numOrNull(r.target), achievement: numOrNull(r.achieve), availability: numOrNull(r.availability),
-      downtimeHours: numOrNull(r.delay) ?? 0,
+      downtimeHours: numOrNull(r.delay),
     })),
   };
   return { book, file, digest };

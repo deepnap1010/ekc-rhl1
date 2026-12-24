@@ -18,6 +18,7 @@ interface FleetDoc {
   machineName?: string;
   machineType?: string;
   status?: string;
+  manual?: boolean;
   lastReadingAt?: string | Date | null;
   lastSeenAt?: string | Date | null;
   updatedAt?: string | Date | null;
@@ -33,7 +34,7 @@ function derivedStatus(d: FleetDoc): string {
   // A machine nobody's collector posts for has no status and never will. It is
   // not offline — nothing is wrong with it — and counting it in the offline
   // tile reads as a machine that is down to anybody glancing at the fleet.
-  if ((d as { manual?: boolean }).manual && !d.lastReadingAt) return 'manual';
+  if (d.manual && !d.lastReadingAt) return 'manual';
   const raw = normalizeStatus(d.status || 'offline').toLowerCase();
   if (raw === 'offline') return raw;
   const seen = d.lastReadingAt || d.lastSeenAt || d._latestRow?.timestamp || null;
@@ -89,7 +90,10 @@ export async function getFleetSnapshot(scope: string[] | null = null): Promise<F
   const docs = await Machine.aggregate<FleetDoc>(pipeline);
 
   return docs.map((d) => {
-    const data = d._latestRow?.data || {};
+    // A code registered by hand may have readings under it from a machine since
+    // taken off the system. They are not this one's, and must not raise alerts
+    // in its name.
+    const data = (derivedStatus(d) === 'manual' ? null : d._latestRow?.data) || {};
     const ref = d.code || d.machineId || String(d._id);
     const profile = getProfile(ref);
     const { named, inputs, outputs, registers } = normalizeData(data);

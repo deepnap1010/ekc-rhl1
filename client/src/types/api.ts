@@ -237,7 +237,11 @@ export interface MachineActivityRow {
   code: string;
   name: string;
   type: string | null;
-  status: string;      // dominant state during the range: running | idle | stopped | offline
+  status: string;      // dominant state during the range: running | idle | stopped | offline | manual
+  /** Nothing measured this machine in the range: its pieces are typed in, a
+   *  shift at a time. The four time buckets are 0 because they are UNKNOWN, not
+   *  because it stood still — never print them, or divide by its window. */
+  manual?: boolean;
   live: boolean;       // machine actually sent telemetry in the range
   readings: number;
   firstSeen: string | null;
@@ -708,6 +712,21 @@ export interface StageTemplate { name: string; defaultSec: number }
 export interface HourlyProduction {
   key: string | null;                    // which counter the bars came from
   hours: { t: string; made: number }[];  // ISO hour start (anchored to `from`) → pieces
+  /** A hand-entered machine has no hours to draw. It answers with the shifts
+   *  the window touches instead, up to now. */
+  manual?: boolean;
+  shifts?: ShiftEntry[];
+}
+/** One shift of a hand-entered machine: its own times, and what was typed for it. */
+export interface ShiftEntry {
+  name: string;
+  from: string;
+  to: string;
+  pieces: number | null;      // for the whole shift — null = nobody has entered anything
+  inWindow: number | null;    // the part of it inside the window asked for
+  upTo: string | null;        // how far into the shift the figure reaches
+  /** What a new figure would take the place of — only sent to people who may enter one. */
+  entries?: { id: string; pieces: number; by: string; mine: boolean }[];
 }
 
 // The name people call a machine. Server-side and shared, so one rename

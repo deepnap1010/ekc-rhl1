@@ -101,7 +101,7 @@ export function effectiveStatus(
  *  One helper, used by the Machines page and the Dashboard board alike, so the
  *  two surfaces cannot drift into answering "now" differently. */
 export function liveStatus(
-  m: Pick<Machine, 'status' | 'lastReadingAt' | 'linkLastSilentAt' | 'lastLiveReadingAt'>,
+  m: Pick<Machine, 'status' | 'lastReadingAt' | 'linkLastSilentAt' | 'lastLiveReadingAt' | 'manual'>,
   tick?: { status?: string | null; lastReadingAt?: string | null } | null,
   now = Date.now(),
 ): string {
@@ -111,7 +111,7 @@ export function liveStatus(
   // Hand-made machine, never heard from: it has no status and is not waiting
   // for one. "Signal Lost" on a machine that has no signal to lose reads as a
   // fault; "Manual" says what is actually true.
-  if ((m as { manual?: boolean }).manual && !m.lastReadingAt && !tick?.lastReadingAt) return 'manual';
+  if (m.manual && !m.lastReadingAt && !tick?.lastReadingAt) return 'manual';
   const tickAt = Date.parse(tick?.lastReadingAt ?? '') || 0;
   const docAt = Date.parse(String(m.lastReadingAt ?? '')) || 0;
   return effectiveStatus(
@@ -167,15 +167,16 @@ export interface StatusTally {
   offline: number;
 }
 
-/** Status counts driven by the reported status field. */
+/** Status counts driven by the reported status field. A hand-made machine is in
+ *  the total and in none of the states: it has no signal to have lost. */
 export function statusCounts(machines: Machine[]): StatusTally {
   const c: StatusTally = { total: machines.length, running: 0, idle: 0, stopped: 0, offline: 0 };
   for (const m of machines) {
-    const s = effectiveStatus(m);
+    const s = liveStatus(m);
     if (s === 'running') c.running += 1;
     else if (s === 'idle') c.idle += 1;
     else if (s === 'stopped') c.stopped += 1;
-    else c.offline += 1;
+    else if (s !== 'manual') c.offline += 1;
   }
   return c;
 }

@@ -490,11 +490,15 @@ function RawArchive(): JSX.Element {
                     <h3 className="font-semibold text-primary truncate">{mName(code)}</h3>
                     <div className="data text-[11px] text-steel truncate">{String(code).toUpperCase()}{machine.subtitle ? ` · ${machine.subtitle}` : ''}</div>
                   </div>
-                  <StatusPill status={effectiveStatus({
-                    status: machine.status,
-                    lastReadingAt: (machine.latest?.ts || machine.lastSeenAt) ? new Date((machine.latest?.ts || machine.lastSeenAt) as string).toISOString() : null,
-                  })} />
-                  <FreshnessPill lastSeenAt={machine.lastSeenAt} />
+                  {machine.manual && !machine.lastReadingAt ? <StatusPill status="manual" title="Entered by hand — no collector posts readings for it" /> : (
+                    <>
+                      <StatusPill status={effectiveStatus({
+                        status: machine.status,
+                        lastReadingAt: (machine.latest?.ts || machine.lastSeenAt) ? new Date((machine.latest?.ts || machine.lastSeenAt) as string).toISOString() : null,
+                      })} />
+                      <FreshnessPill lastSeenAt={machine.lastSeenAt} />
+                    </>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-x-6 gap-y-2">
                   <Stat label="Total Readings" value={fmtNum(machine.telemetryCount || 0)} />

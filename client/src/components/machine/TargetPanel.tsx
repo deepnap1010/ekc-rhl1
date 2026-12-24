@@ -147,7 +147,9 @@ export default function TargetPanel({ code, actRow, dayFrom, dayTo, label = 'Tod
       {!!error && (
         <div className="mt-5 pt-4 border-t border-line text-[11px] text-steel">{(error as Error).message}</div>
       )}
-      {hours.length >= 2 && (() => {
+      {/* …and no hours for a machine entered by hand: one figure a shift,
+          spread evenly over it, would draw eight bars nobody observed. */}
+      {hours.length >= 2 && (byDay || !actRow?.manual) && (() => {
         const max = Math.max(...hours.map((h) => Math.max(h.actual, h.target)), 1);
         return (
           <div className="mt-5 pt-4 border-t border-line">

@@ -252,7 +252,8 @@ export const rbacApi = {
 // The error-correction book — needs the `corrections` module (view / create / delete).
 export const correctionApi = {
   list: (params?: { machineId?: string; from?: string; to?: string; revoked?: '1' }) => get<MachineCorrection[]>('/corrections', params),
-  create: (body: { machineRef: string; from: string; to: string; time: CorrectionTime | null; pieces: number | null; downtimeReason?: string; reason: string }) =>
+  // `replaces`: the entries this one takes the place of — the ones the person was shown.
+  create: (body: { machineRef: string; from: string; to: string; time: CorrectionTime | null; pieces: number | null; downtimeReason?: string; reason: string; replaces?: string[] }) =>
     post<MachineCorrection>('/corrections', body),
   revoke: (id: string, reason?: string) => post<{ revoked: boolean }>(`/corrections/${id}/revoke`, { reason: reason || '' }),
 };

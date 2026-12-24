@@ -15,6 +15,7 @@ import { ProductionHistoryModal } from '../ProductionHistory';
 import { useAuthStore } from '../../store/auth';
 import { machineApi, downtimeApi } from '../../api/endpoints';
 import TargetPanel from './TargetPanel';
+import { AddProductionButton, ManualProductionModal, ManualShifts, useCanAddProduction } from './ManualMachine';
 import { StatusPill } from '../ui';
 import PressureRing from '../PressureRing';
 import Sparkline from '../Sparkline';
@@ -54,20 +55,25 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
   const id = machine.machineId || machine.id || machine._id;
   const canProd = useAuthStore((st) => st.can)('production', 'view');
   const [prodHistory, setProdHistory] = useState(false);
+  // Entered by hand: no collector has ever posted for it. Its page is pieces
+  // and shifts — nothing measured, so nothing to ask the telemetry for.
+  const byHand = status === 'manual';
+  const canAdd = useCanAddProduction() && byHand;
+  const [entry, setEntry] = useState<{ from?: string; to?: string } | null>(null);
   const liveTel = useMachineTelemetry(id);
 
   const { data: stats } = useQuery({
     queryKey: ['machine-stats', id],
     queryFn: () => machineApi.stats(id, { window: 200 }).then((r) => r.data),
     refetchInterval: 10000,
-    enabled: !!id,
+    enabled: !!id && !byHand,
   });
   const statByKey = useMemo(() => Object.fromEntries((stats?.metrics || []).map((m) => [m.key, m])) as Record<string, MetricStat>, [stats]);
 
   const { data: downtime } = useQuery({
     queryKey: ['machine-downtime-sum', id],
     queryFn: () => downtimeApi.list({ machineId: id, limit: 100 }).then((r) => r.data),
-    enabled: !!id,
+    enabled: !!id && !byHand,
   });
 
   // ── ONE window for the whole page ────────────────────────────────────────
@@ -127,15 +133,17 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
   const codes = [machine.code, machine.machineId, machine.id, machine._id]
     .filter(Boolean).map((c) => String(c).toUpperCase());
   const actRow = (dayAct?.data || []).find((r) => codes.includes(String(r.code).toUpperCase()));
+  // …and so is a window from before a hand-made machine got its collector.
+  const handWindow = byHand || !!actRow?.manual;
 
   // A furnace makes heat, not pieces; and a machine with no counter still
   // measures something (lib/headline decides WHICH signal). Both answers stand
   // where the piece count would otherwise go, over exactly this window.
-  const furnace = codes.some((c) => isFurnaceRef(c));
+  const furnace = !handWindow && codes.some((c) => isFurnaceRef(c));
   const liveParams = flattenParams(
     Object.keys(machine.currentParameters || {}).length ? machine.currentParameters as Record<string, unknown> : (machine.latestData || {}),
   );
-  const headline = !furnace && actRow && actRow.productionKey == null ? computeHeadline(liveParams) : null;
+  const headline = !furnace && !handWindow && actRow && actRow.productionKey == null ? computeHeadline(liveParams) : null;
   const avgKey = headline?.key;
   // The stored code VERBATIM, not the upper-cased comparison form: /machines/:code
   // resolves by EXACT match (controllers/machine.controller#findMachine), so an
@@ -197,7 +205,7 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
             other row on it was already elsewhere: the pill and last-seen are in
             this header, its Uptime is the number the Production card calls
             Efficiency, and View Details went where the Specs tab goes. */}
-        <div className="flex items-center gap-4 flex-wrap">
+        {!byHand && <div className="flex items-center gap-4 flex-wrap">
           <div className="text-right">
             <div className="text-[10px] uppercase tracking-wider text-white/45">Last Seen</div>
             <div className="text-sm font-medium">{fmtClock(lastSeenAt)}</div>
@@ -213,7 +221,7 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
             </div>
             <PressureRing value={m.health} status={m.healthStatus} size={40} stroke={5} />
           </div>
-        </div>
+        </div>}
       </div>
 
       {/* The page's ONE window control. It sits above every figure it governs,
@@ -233,9 +241,10 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
           {win ? `${fmtTime(win.from)} → ${fmtTime(win.to)}` : 'Pick a start date and an end date'}
           {actFetching && <span className="text-accent"> · updating…</span>}
         </span>
+        {canAdd && win && <AddProductionButton onClick={() => setEntry({ from: winFromISO, to: winToISO })} />}
         {/* This machine's counter advances in this window — and where to
             correct one. Scoped to THIS machine; the dashboard's copy is the fleet's. */}
-        {canProd && win && (
+        {canProd && win && !byHand && (
           <button onClick={() => setProdHistory(true)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-accent/30 bg-accent/5 px-2.5 py-1.5 text-xs font-medium text-accent hover:bg-accent/10 transition-colors shrink-0">
             <ListOrdered size={13} /> Production history
@@ -245,6 +254,9 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
       {prodHistory && win && (
         <ProductionHistoryModal from={winFromISO} to={winToISO} machineId={String(id)}
           windowLabel={`${mName(String(id))} · ${winLabel}`} onClose={() => setProdHistory(false)} />
+      )}
+      {entry && (
+        <ManualProductionModal code={rawCode} name={mName(String(id))} from={entry.from} to={entry.to} onClose={() => setEntry(null)} />
       )}
 
       {/* Operator target — what am I making, what's the target, how far am I */}
@@ -282,14 +294,14 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
           </Panel>
         )}
 
-        <Panel icon={BarChart3} title={furnace ? 'Temperature & Runtime' : 'Production & Runtime'}
+        <Panel icon={BarChart3} title={handWindow ? 'Production' : furnace ? 'Temperature & Runtime' : 'Production & Runtime'}
           className={`${m.hasTemp ? '' : 'lg:col-span-2'} ${actFetching ? 'opacity-60 transition-opacity' : 'transition-opacity'}`}>
           {/* What the window produced — or, for a machine that counts nothing,
               what it measured instead. */}
           <div className="rounded-lg border border-line bg-base px-4 py-3 mb-4">
             <div className="text-[10px] uppercase tracking-wide text-steel">
               {furnace ? 'Avg temperature' : avgKey ? prettyKey(avgKey) : 'Production'} · {winLabel}
-              {actRow?.corrected && <span className="pill bg-idle/10 text-idle normal-case tracking-normal !text-[9px] ml-1.5" title="A correction from the error-correction book overlaps this window: part of these figures is what a person recorded, not what the machine sent">corrected</span>}
+              {actRow?.corrected && !handWindow && <span className="pill bg-idle/10 text-idle normal-case tracking-normal !text-[9px] ml-1.5" title="A correction from the error-correction book overlaps this window: part of these figures is what a person recorded, not what the machine sent">corrected</span>}
             </div>
             {furnace ? (
               <>
@@ -314,6 +326,13 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
                     : `${prettyKey(avgKey)} — nothing reported in this window`}
                 </div>
               </>
+            ) : handWindow ? (
+              <>
+                <div className="data text-3xl font-bold text-primary leading-tight">
+                  {actRow?.production != null ? fmtNum(actRow.production) : '—'} <span className="text-sm font-medium text-steel">pcs</span>
+                </div>
+                <div className="text-[10px] text-steel mt-0.5">{actRow?.production != null ? 'entered by hand' : 'nothing entered yet'}</div>
+              </>
             ) : (
               <>
                 <div className="data text-3xl font-bold text-primary leading-tight">
@@ -327,6 +346,14 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
               </>
             )}
           </div>
+          {handWindow ? (
+            <>
+              <div className="label mb-2">Shift timing</div>
+              {win && <ManualShifts code={rawCode} from={winFromISO as string} to={winToISO as string}
+                onAdd={canAdd ? (a, z) => setEntry({ from: a, to: z }) : undefined} />}
+              <div className="text-[11px] text-steel mt-3">No collector measures this machine, so there is no runtime, idle or stopped time to show.</div>
+            </>
+          ) : (<>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
             <MiniStat label="Runtime" value={fmtDuration(m.runtimeMs)} color="#059669" />
             <MiniStat label="Idle" value={fmtDuration(m.idleMs)} color="#D97706" />
@@ -355,6 +382,7 @@ export default function MachineOverview({ machine, status, lastSeenAt, onTab }: 
               <span title="Window time the machine's own run / idle / stopped counters never claimed — they do not tick while its motors are off or it is in manual mode"> · {fmtDuration(actRow.unaccountedMs as number)} in no state</span>
             )}
           </div>
+          </>)}
         </Panel>
       </div>
 

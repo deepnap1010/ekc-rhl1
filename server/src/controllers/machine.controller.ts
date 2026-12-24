@@ -19,7 +19,10 @@ import { counterKeys, windowKeys } from '../services/counterKey.service.js';
 import { getProfile } from '../config/machineProfiles.js';
 import { machineScope } from '../utils/scope.js';
 import { computeActivity, stepEvents, PROD_STEP_PER_MIN } from '../services/activity.service.js';
-import { loadCorrections, correctSteps, inPiecesPeriod } from '../utils/corrections.js';
+import { loadCorrections, correctSteps, inPiecesPeriod, piecesWithin } from '../utils/corrections.js';
+import { daysOf, dayStartMs, shiftLengthSec } from '../services/plantReport.service.js';
+import { loadShifts } from './config.controller.js';
+import { PLANT_TZ_MIN } from './export.controller.js';
 import { cached, invalidate } from '../utils/cache.js';
 import { readingSignature, pickColumns } from '../utils/history.js';
 import { MachineLabel } from '../models/MachineLabel.js';
@@ -33,6 +36,8 @@ import { AuditLog } from '../models/AuditLog.js';
 import { refMatch, normRef } from '../utils/machineRef.js';
 import { excludedPiecesBy } from '../utils/prodclass.js';
 import { normalizeStatus, sessionStateAt } from '../utils/status.js';
+import { userCan } from '../middleware/auth.js';
+import type { AuthUser } from '../types/auth.js';
 
 const PLANT_POP = { path: 'plant', select: 'name code location' };
 
@@ -62,6 +67,11 @@ type LeanMachine = IMachine & {
   machineId?: string;
   [key: string]: unknown;
 };
+
+// Registered by hand and never heard from: whatever telemetry sits under its
+// code was sent by a machine that has since been taken off the system (delete
+// keeps the readings), and none of it is this machine's latest anything.
+const BY_HAND = { $and: [{ $eq: ['$manual', true] }, { $not: ['$lastReadingAt'] }] };
 
 // GET /machines — paginated, filterable list.
 // Each machine is enriched with its latest telemetry payload (`latestData`) and
@@ -118,8 +128,8 @@ export const listMachines = asyncHandler(async (req, res) => {
       },
       {
         $addFields: {
-          latestData:    { $ifNull: [{ $first: '$_latest.data' }, {}] },
-          lastReadingAt: { $ifNull: ['$lastReadingAt', { $first: '$_latest.timestamp' }] },
+          latestData:    { $cond: [BY_HAND, {}, { $ifNull: [{ $first: '$_latest.data' }, {}] }] },
+          lastReadingAt: { $cond: [BY_HAND, null, { $ifNull: ['$lastReadingAt', { $first: '$_latest.timestamp' }] }] },
         },
       },
       { $lookup: { from: 'plants', localField: 'plant', foreignField: '_id', as: '_plant' } },
@@ -453,15 +463,16 @@ export const getMachine = asyncHandler(async (req, res) => {
   if (!inUserScope(req.user as ScopeUser, m.code, m.machineId)) return fail(res, 403, 'You are not assigned to this machine');
 
   const ref = m.code || m.machineId || String(m._id);
+  const byHand = !!m.manual && !m.lastReadingAt;   // see BY_HAND
 
   // Reading count + the most recent reading that actually carries data (a dataless
   // PLC heartbeat must not blank the parameters). Fall back to the plain latest.
-  const [telemetryCount, latestWithData] = await Promise.all([
+  const [telemetryCount, latestWithData] = byHand ? [0, null] : await Promise.all([
     Telemetry.countDocuments({ machineId: ref }),
     Telemetry.findOne({ machineId: ref, data: { $exists: true, $ne: {} } }).sort({ timestamp: -1 }).lean(),
   ]);
-  const latestTelemetry =
-    latestWithData ?? (await Telemetry.findOne({ machineId: ref }).sort({ timestamp: -1 }).lean());
+  const latestTelemetry = byHand ? null
+    : latestWithData ?? (await Telemetry.findOne({ machineId: ref }).sort({ timestamp: -1 }).lean());
 
   // Params shown on the detail page: prefer the machine's own live snapshot, else
   // the latest telemetry payload — flattened so nested PLC signals render.
@@ -476,7 +487,9 @@ export const getMachine = asyncHandler(async (req, res) => {
   const rankedNamed = rankNamed(named);
   const profile = getProfile(ref);
   const faultCount = named.filter((x) => x.fault).length;
-  const mid = (m.machineId as string) || String(m._id);
+  // `machineId` is written by a collector. A machine added on the screen has only
+  // its code, and that is what its page must look things up by and show.
+  const mid = (m.machineId as string) || ref;
   const firstDefined = (...vals: unknown[]): unknown => vals.find((v) => v !== undefined && v !== null && v !== '') ?? null;
 
   return ok(res, {
@@ -489,7 +502,9 @@ export const getMachine = asyncHandler(async (req, res) => {
     subtitle: profile?.subtitle || null,
     class: profile?.class || null,
     isActive: (m.isActive as boolean) !== false,
-    lastSeenAt: firstDefined(m.lastSeenAt, m.lastReadingAt, m.updatedAt),
+    // updatedAt is a fair stand-in on a mirrored machine (only ingest writes it).
+    // On a hand-made one it is the moment somebody added it, not a sighting.
+    lastSeenAt: byHand ? null : firstDefined(m.lastSeenAt, m.lastReadingAt, m.updatedAt),
     linkLastSilentAt: m.linkLastSilentAt ?? null,
     lastLiveReadingAt: m.lastLiveReadingAt ?? null,
     registeredAt: firstDefined(m.registeredAt, m.createdAt),
@@ -779,12 +794,60 @@ export const machineHistory = asyncHandler(async (req, res) => {
   });
 });
 
+/** What was typed in for a hand-entered machine, shift by shift: every shift
+ *  that [from, to] touches, with its own times. */
+async function enteredShifts(refs: string[], from: Date, to: Date, user: AuthUser | undefined): Promise<Record<string, unknown>[]> {
+  const defs = await loadShifts();
+  const a = from.getTime(), z = to.getTime();
+  // From the day before: a night shift that opened yesterday reaches into today.
+  const touched = daysOf(a - 24 * 3600_000, z, PLANT_TZ_MIN, defs)
+    .flatMap((day) => defs.map((s) => {
+      const start = dayStartMs(day, PLANT_TZ_MIN, [s]);
+      return { name: s.name, from: start, to: start + shiftLengthSec(s) * 1000 };
+    }))
+    .filter((s) => s.from < z && s.to > a)
+    .sort((x, y) => x.from - y.from);
+  if (!touched.length) return [];
+  const book = await loadCorrections(refs, new Date(touched[0].from), new Date(Math.max(...touched.map((s) => s.to))));
+  const entered = (book.get(refs[0].toUpperCase()) || []).filter((c) => c.pieces != null);
+  const mayEnter = userCan(user, 'corrections', 'create');
+  const me = String(user?._id || '');
+  return touched.map((s) => {
+    const said = entered.filter((c) => new Date(c.from).getTime() < s.to && new Date(c.to).getTime() > s.from);
+    const made = (f: number, t: number): number | null => (said.length ? said.reduce((n, c) => n + piecesWithin(c, f, t), 0) : null);
+    return {
+      name: s.name, from: new Date(s.from).toISOString(), to: new Date(s.to).toISOString(),
+      pieces: made(s.from, s.to),
+      // The part of it this window covers: an hour picked out of a shift gets
+      // that hour's share, the same share the machine's total for it shows.
+      inWindow: made(Math.max(s.from, a), Math.min(s.to, z)),
+      // How far into the shift the figure reaches. One typed at eleven says
+      // nothing about the hours after eleven.
+      upTo: said.length ? new Date(Math.min(s.to, Math.max(...said.map((c) => new Date(c.to).getTime())))).toISOString() : null,
+      ...(mayEnter && {
+        entries: said.map((c) => ({ id: String(c._id), pieces: c.pieces, by: c.createdBy?.name || '', mine: !!me && c.createdBy?.id === me })),
+      }),
+    };
+  });
+}
+
 // ── Hourly production ────────────────────────────────────────────────────────
 // GET /machines/:code/hourly?from&to — pieces made per hour, from the same
 // confirmed-step rules as the activity engine (a shift reset is not
 // production; a single garbage sample is not a piece). Buckets are anchored to
 // the request's `from`, so a client on the plant's half-hour-offset clock gets
 // 07:00–08:00 LOCAL bars, not UTC ones. Feeds the target board's hourly bars.
+//
+// A machine whose pieces are typed in has no hours to draw. What it has is a
+// figure per SHIFT, so that is what it answers with (`shifts`): each shift the
+// window touches, its own times, and the pieces entered for it — null when
+// nobody has entered anything, which is not the same as none made. It is
+// answered here rather than from GET /corrections because that book needs a
+// permission most people reading the board do not have. Whoever may ENTER
+// production also gets the entries behind each figure: saving a new one has to
+// name what it takes the place of (POST /corrections `replaces`), and a person
+// allowed to add but not to read the book must not be locked out of correcting
+// the number they typed an hour ago.
 export const machineHourly = asyncHandler(async (req, res) => {
   const m = await findMachine(req.params.code);
   if (!m) return fail(res, 404, 'Machine not found');
@@ -802,6 +865,16 @@ export const machineHourly = asyncHandler(async (req, res) => {
   if (fromD >= toD) return fail(res, 400, 'from must be before to');
   if (toD.getTime() - fromD.getTime() > 7 * 24 * 3600_000) return fail(res, 400, 'window too large (max 7 days)');
   const endD = new Date(Math.min(toD.getTime(), Date.now()));
+
+  const meta = { from: fromD.toISOString(), to: endD.toISOString() };
+  const shifts = m.manual ? await enteredShifts(refs, fromD, endD, req.user as AuthUser | undefined) : null;
+  if (shifts && !(await Telemetry.exists({ machineId: { $in: refs }, timestamp: { $gte: fromD, $lte: endD } }))) {
+    return ok(res, { key: null, hours: [], manual: true, shifts }, meta);
+  }
+  // Readings under its code in this window: a collector was fitted later, or a
+  // machine of the same name was taken off earlier. Those hours are drawn like
+  // anybody's, and what was typed still goes with them.
+  const typed = shifts ? { shifts } : {};
 
   // Counter key from the machine's current snapshot — the timeline's choice too.
   // …or, when that snapshot carries none (a reading sent while the PLC was
@@ -845,10 +918,10 @@ export const machineHourly = asyncHandler(async (req, res) => {
       return [...byHour.entries()].sort((a, b) => a[0] - b[0])
         .map(([t, made]) => ({ t: new Date(t).toISOString(), made }));
     });
-    return ok(res, { key: dc.key, hours }, { from: fromD.toISOString(), to: endD.toISOString() });
+    return ok(res, { key: dc.key, hours, ...typed }, meta);
   }
 
-  if (!key) return ok(res, { key: null, hours: [] });
+  if (!key) return ok(res, { key: null, hours: [], ...typed });
 
   const HOUR = 3600_000;
   const cacheKey = `hourly:${refs.join('|')}:${key}:${fromD.toISOString()}:${endD.toISOString()}`;
@@ -901,8 +974,8 @@ export const machineHourly = asyncHandler(async (req, res) => {
   // A recovered key names the counter; a window that never read it has nothing
   // to draw — "cannot count", the answer the card and the board give, not
   // eight hours of zero. (Pieces an error correction put there still draw.)
-  if (standing?.recovered && !read && !hours.length) return ok(res, { key: null, hours: [] });
-  return ok(res, { key, hours }, { from: fromD.toISOString(), to: endD.toISOString() });
+  if (standing?.recovered && !read && !hours.length) return ok(res, { key: null, hours: [], ...typed });
+  return ok(res, { key, hours, ...typed }, meta);
 });
 
 // ── Display names ────────────────────────────────────────────────────────────
@@ -1138,6 +1211,15 @@ export const createMachine = asyncHandler(async (req, res) => {
     // here would put a red pill on a machine that is cutting pipe.
     manual: true, manualBy: who, installedOn: new Date(),
   });
+
+  // "What the floor calls it": every screen reads a name from the labels, so a
+  // name given here has to be one, or it is typed and never seen.
+  if (name && name !== code) {
+    await MachineLabel.deleteMany({ machineRef: refMatch(code) });
+    await MachineLabel.create({ machineRef: code, displayName: name, updatedBy: who });
+    invalidate('machinelabels');
+  }
+  invalidateProductionReads();   // the boards list it from their next look
 
   // Optional, and deliberately not required: a machine with no group simply
   // lands on the card its code spells, exactly like every other machine.

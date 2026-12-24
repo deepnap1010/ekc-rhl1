@@ -243,6 +243,9 @@ export function subjectFor(s: Pick<IReportSchedule, 'name' | 'subject'>, win: Re
     .slice(0, 200);
 }
 
+/** Why a section has no figure: no machine in it counts, or nobody typed one in. */
+const noPieces = (x: WorkbookDigest['sections'][number]): string => (x.downtimeHours == null ? 'nothing entered' : 'no counter');
+
 export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: WorkbookDigest, opts: { file: string; attached: boolean; tooBig: boolean; sentAt: number; shifts: ShiftDef[] }): { subject: string; text: string; html: string } {
   const subject = subjectFor(s, win, digest.scope, opts.sentAt);
   const { when } = describeSchedule(s, opts.shifts);
@@ -265,7 +268,7 @@ export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: Workbo
       ...(digest.offlineMs >= MIN ? [`Signal lost: ${dur(digest.offlineMs)} (no data from the machine — not downtime)`] : []),
       `Machines: ${digest.machines} (${digest.reporting} sent data) · downtime events: ${digest.downtimeEvents}${digest.openNow ? ` (${digest.openNow} still open)` : ''}`,
       '',
-      ...digest.sections.map((x) => `${x.name}: ${x.production == null ? 'no counter' : `${int(x.production)} pcs`}${x.target != null ? ` / ${int(x.target)} (${pct(x.achievement)})` : ''} · availability ${pct(x.availability)} · downtime ${x.downtimeHours} h`),
+      ...digest.sections.map((x) => `${x.name}: ${x.production == null ? noPieces(x) : `${int(x.production)} pcs`}${x.target != null ? ` / ${int(x.target)} (${pct(x.achievement)})` : ''}${x.downtimeHours == null ? ' · entered by hand' : ` · availability ${pct(x.availability)} · downtime ${x.downtimeHours} h`}`),
       '',
     );
   }
@@ -294,9 +297,11 @@ export function composeEmail(s: EmailSchedule, win: ReportWindow, digest: Workbo
       // Five columns, so a phone shows them all; machine counts are in the workbook.
       `<tr style="background:#f8fafc"><th align="left" style="${th}">Section</th><th align="right" style="${th}">Pieces</th><th align="right" style="${th}">Target</th><th align="right" style="${th}">Availability</th><th align="right" style="${th}">Downtime</th></tr>`,
       ...digest.sections.map((x) => `<tr><td style="${td}">${esc(x.name)}</td>`
-        + `<td align="right" style="${td};font-weight:600">${x.production == null ? '<span style="color:#94a3b8">no counter</span>' : int(x.production)}</td>`
+        + `<td align="right" style="${td};font-weight:600">${x.production == null ? `<span style="color:#94a3b8">${noPieces(x)}</span>` : int(x.production)}</td>`
         + `<td align="right" style="${td};white-space:nowrap">${x.target == null ? '—' : `${int(x.target)} · ${pct(x.achievement)}`}</td>`
-        + `<td align="right" style="${td}">${pct(x.availability)}</td><td align="right" style="${td};white-space:nowrap">${x.downtimeHours} h</td></tr>`),
+        // Nothing measures the time of a section entered by hand: say so where its hours would be.
+        + (x.downtimeHours == null ? `<td align="right" colspan="2" style="${td};color:#94a3b8;white-space:nowrap">entered by hand</td></tr>`
+          : `<td align="right" style="${td}">${pct(x.availability)}</td><td align="right" style="${td};white-space:nowrap">${x.downtimeHours} h</td></tr>`)),
       '</table>',
     ].join('') : '',
   ].join('');

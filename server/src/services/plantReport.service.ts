@@ -170,8 +170,10 @@ export function splitByEnvelope(s: number, e: number, es: number, ee: number): {
   return { inside, outside };
 }
 
+/** `byHand` names the machines whose pieces are typed in: the grid takes their
+ *  pieces like anyone's, and books no time for them — nothing measured any. */
 export async function computePlantReport(
-  machines: string[], from: Date, to: Date, tzMin: number, shifts: ShiftDef[],
+  machines: string[], from: Date, to: Date, tzMin: number, shifts: ShiftDef[], byHand: string[] = [],
 ): Promise<PlantReport> {
   const fromMs = from.getTime(); const toMs = to.getTime();
   const days = daysOf(fromMs, toMs, tzMin, shifts);
@@ -221,7 +223,11 @@ export async function computePlantReport(
   for (const code of machines) {
     for (const c of corrections.get(code.toUpperCase()) || []) {
       const o = overlapOf(c, fromMs, toMs);
-      if (o) for (const piece of splitByBucket(o.s, o.e, tzMin, shifts)) get(code, piece.day).corrected = true;
+      if (o) for (const piece of splitByBucket(o.s, o.e, tzMin, shifts)) {
+        const r = get(code, piece.day);
+        r.corrected = true;
+        if (c.pieces != null) r.pieces[piece.shift] ??= 0;   // a typed 0 is a figure; a shift nobody typed in has none
+      }
     }
   }
 
@@ -299,7 +305,9 @@ export async function computePlantReport(
       first = false;
     }
   };
+  const untimed = new Set(byHand.map((c) => c.toUpperCase()));
   for (const code of machines) {
+    if (untimed.has(code.toUpperCase())) continue;
     const env = envelope.get(code.toUpperCase());
     const list = byMachine.get(code) || [];
     // A corrected period is nobody else's to describe: cut it out of every

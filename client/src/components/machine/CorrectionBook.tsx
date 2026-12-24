@@ -94,6 +94,9 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
   const [picked, setPicked] = useState('');
   const code = machine?.code ?? picked;
   const name = machine?.name ?? (code ? mName(code) : '');
+  // No collector on it: its pieces can be written here, its time cannot — the
+  // server refuses that, because nobody was there to measure it.
+  const byHand = (machines || []).some((m) => String(m.code || m._id) === code && !!m.manual && !m.lastReadingAt);
 
   const [form, setForm] = useState({
     from: toLocalInput(from ?? new Date(new Date().setHours(0, 0, 0, 0))),
@@ -111,7 +114,8 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
   const fromT = fromLocalInput(form.from) ? new Date(form.from).getTime() : null;
   const toT = fromLocalInput(form.to) ? new Date(form.to).getTime() : null;
   const periodMs = fromT != null && toT != null ? Math.max(0, toT - fromT) : 0;   // unknown until both ends are typed
-  const amounts = { running: parseDur(form.running), idle: parseDur(form.idle), stopped: parseDur(form.stopped) };
+  const amounts = byHand ? { running: 0, idle: 0, stopped: 0 }
+    : { running: parseDur(form.running), idle: parseDur(form.idle), stopped: parseDur(form.stopped) };
   const badDur = Object.values(amounts).some((v) => v === null);
   const saidMs = (amounts.running || 0) + (amounts.idle || 0) + (amounts.stopped || 0);
   const leftMs = periodMs - saidMs;
@@ -145,7 +149,7 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
       if (badDur) throw new Error('Durations read like "4h 10m", "4:10" or minutes ("250")');
       if (saidMs > periodMs + MIN_MS) throw new Error(`Running + idle + stopped (${fmtDur(saidMs)}) is longer than the period (${fmtDur(periodMs)})`);
       const time = saidMs > 0 ? { runningMs: amounts.running || 0, idleMs: amounts.idle || 0, stoppedMs: amounts.stopped || 0 } : null;
-      if (!time && pieces === null) throw new Error('Say how the period\'s time went, how many pieces it made, or both');
+      if (!time && pieces === null) throw new Error(byHand ? 'Enter the pieces it made in that period' : 'Say how the period\'s time went, how many pieces it made, or both');
       if (form.reason.trim().length < 3) throw new Error('Say why this correction is needed (at least 3 characters)');
       return correctionApi.create({
         machineRef: code, from: f, to: t, time, pieces,
@@ -197,7 +201,7 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
             </label>
           </div>
 
-          <div>
+          {!byHand && <div>
             <div className="flex items-baseline justify-between gap-3 mb-1.5">
               <span className="label">How the period's time really went{periodMs > 0 ? ` — ${fmtDur(periodMs)} in all` : ''}</span>
               <span className="flex items-center gap-1 text-[11px] text-steel">
@@ -225,7 +229,7 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
                     : leftMs >= MIN_MS ? `${fmtDur(leftMs)} of the period is unaccounted for — it will count as signal lost.`
                       : 'The whole period is accounted for.'}
             </div>
-          </div>
+          </div>}
 
           {hasDown && (
             <label className="block">
@@ -239,8 +243,10 @@ export default function CorrectionBook({ machine, from, to, onRecorded }: {
           <label className="block">
             <span className="label block mb-1">Pieces made in that period</span>
             <input type="number" min={0} step={1} value={form.pieces} onChange={(e) => set('pieces', e.target.value)}
-              placeholder="leave empty to keep the recorded count" className={`${inputCls} w-full data`} />
-            <span className="text-[11px] text-steel">The number replaces whatever was counted inside the period — e.g. the 50 pieces made before the collector started. Counting continues from the telemetry after it.</span>
+              placeholder={byHand ? 'e.g. 45' : 'leave empty to keep the recorded count'} className={`${inputCls} w-full data`} />
+            <span className="text-[11px] text-steel">{byHand
+              ? 'This machine has no collector: its pieces are what is entered here, and no running, idle or stopped time is kept for it. “Add production” on the Dashboard does the same, one shift at a time.'
+              : 'The number replaces whatever was counted inside the period — e.g. the 50 pieces made before the collector started. Counting continues from the telemetry after it.'}</span>
           </label>
 
           <label className="block">

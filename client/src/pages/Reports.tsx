@@ -28,9 +28,10 @@ import TargetsReport from '../components/TargetsReport';
 import DiaScheduleReport from '../components/DiaScheduleReport';
 import { ScheduleDiaModal } from '../components/ScheduleDia';
 import { ReportMailModal } from '../components/ReportMail';
+import { ManualShifts } from '../components/machine/ManualMachine';
 import { useAuthStore } from '../store/auth';
 import { toast } from '../store/toast';
-import type { MachineActivityRow, MetricValue } from '../types/api';
+import type { Machine, MachineActivityRow, MetricValue } from '../types/api';
 import { useMachineName, useMachineTitle } from '../lib/machineName';
 
 const ACCENT = '#0D9488';
@@ -71,6 +72,8 @@ export default function Reports() {
     [allRows, machineId],
   );
   const t = useMemo(() => sumActivity(rows, windowMs), [rows, windowMs]);
+  // Nothing in this selection is measured: pieces are typed in, time is unknown.
+  const allByHand = t.manual > 0 && t.manual === t.machines;
 
   // Current statuses (the pills), for the status mix — same rule as every pill.
   const { data: machineList } = useQuery({
@@ -175,7 +178,7 @@ export default function Reports() {
 
         {/* ---- OVERVIEW: the Dashboard's totals, as a report ---- */}
         {tab === 'overview' && (actLoading && !actData ? <Spinner /> : (
-          <OverviewReport rows={rows} t={t} windowLabel={windowLabel} machineId={machineId}
+          <OverviewReport rows={rows} t={t} windowLabel={windowLabel} machineId={machineId} from={fromISO} to={toISO} allByHand={allByHand}
             events={dtSummary?.totalEvents || 0} openNow={dtSummary?.openEvents || 0}
             machines={(machineList || []).filter((m) => !machineId || (m.code || m.machineId) === machineId)} />
         ))}
@@ -191,7 +194,7 @@ export default function Reports() {
           <div className="space-y-5">
             <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
               <StatCard label="Total Output" value={fmtNum(t.production)} sub={`pieces made · ${windowLabel}`} accent={ACCENT} icon={FileBarChart} />
-              <StatCard label="Counting Machines" value={t.reportedProduction} sub="report a piece counter" accent={STEEL} />
+              <StatCard label="Counting Machines" value={t.reportedProduction} sub={`report a piece counter${t.manual ? ` · ${t.manual} more entered by hand` : ''}`} accent={STEEL} />
               <StatCard label="Machines" value={t.machines} sub={`${t.reported} sent data in this window`} accent={STEEL} />
             </div>
 
@@ -232,9 +235,9 @@ export default function Reports() {
                     <tr key={m.code} className="border-t border-line hover:bg-white/5">
                       <td className="px-4 py-2.5 data font-medium text-xs" title={mTitle(m.code)}>{mName(m.code)}</td>
                       <td className="px-4 py-2.5 text-xs text-steel">{prettyType(m.type)}</td>
-                      <td className="px-4 py-2.5 text-xs text-steel">{borrowedFrom(m) ?? (m.productionKey ? prettyKey(m.productionKey) : '—')}</td>
+                      <td className="px-4 py-2.5 text-xs text-steel">{m.manual ? 'entered by hand' : borrowedFrom(m) ?? (m.productionKey ? prettyKey(m.productionKey) : '—')}</td>
                       <td className="px-4 py-2.5"><StatePill status={m.status} /></td>
-                      <td className="px-4 py-2.5 data text-xs text-right text-steel">{fmtNum(m.readings)}</td>
+                      <td className="px-4 py-2.5 data text-xs text-right text-steel">{m.manual ? '—' : fmtNum(m.readings)}</td>
                       <td className="px-4 py-2.5 data text-xs text-right">{m.runningMs ? fmtDuration(m.runningMs) : '—'}</td>
                       <td className="px-4 py-2.5 data text-xs text-right">
                         {m.production != null ? fmtNum(m.production) : <span className="text-steel">—</span>}
@@ -251,7 +254,9 @@ export default function Reports() {
         ))}
 
         {/* ---- DOWNTIME ---- */}
-        {tab === 'downtime' && (actLoading && !actData ? <Spinner /> : (
+        {tab === 'downtime' && (actLoading && !actData ? <Spinner /> : allByHand ? (
+          <div className="panel p-10 text-center text-steel">{NO_TIME}</div>
+        ) : (
           <div className="space-y-5">
             <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
               <StatCard label="Total Downtime" value={fmtDuration(t.downtimeMs)} sub={`idle + stopped · ${windowLabel}`} accent={DEEP_RED} icon={Clock} />
@@ -308,7 +313,9 @@ export default function Reports() {
 
         {/* ---- RELIABILITY ---- */}
         {tab === 'reliability' && (
-          relLoading ? <Spinner /> : (
+          relLoading ? <Spinner /> : allByHand ? (
+            <div className="panel p-10 text-center text-steel">{NO_TIME}</div>
+          ) : (
             <div className="space-y-5">
               <div className="text-xs text-steel">MTBF / MTTR / availability · {windowLabel}.</div>
               {(relData?.machines || []).length === 0 ? (
@@ -349,10 +356,13 @@ export default function Reports() {
   );
 }
 
+const NO_TIME = 'Entered by hand — no collector measures its time, so there is no runtime or downtime to report. Its pieces are on the Production tab.';
+
 // ── Overview: the Dashboard's window totals, as a report ─────────────────────
-function OverviewReport({ rows, t, windowLabel, machineId, events, openNow, machines }: {
+function OverviewReport({ rows, t, windowLabel, machineId, from, to, allByHand, events, openNow, machines }: {
   rows: MachineActivityRow[]; t: ReturnType<typeof sumActivity>; windowLabel: string; machineId: string;
-  events: number; openNow: number; machines: { code?: string; machineId?: string; status?: string; lastReadingAt?: string | null }[];
+  from?: string; to?: string; allByHand: boolean;
+  events: number; openNow: number; machines: Machine[];
 }) {
   const mName = useMachineName();
   // What the window was spent on — the Dashboard's donut, same five figures.
@@ -369,23 +379,45 @@ function OverviewReport({ rows, t, windowLabel, machineId, events, openNow, mach
   // silence = Signal Lost), so this donut and the Machines page agree.
   const now: Record<string, number> = { running: 0, idle: 0, stopped: 0, offline: 0 };
   for (const m of machines) {
-    const s = liveStatus({ status: m.status, lastReadingAt: m.lastReadingAt } as Parameters<typeof liveStatus>[0]);
+    const live = liveStatus(m);
+    const s = live === 'network' ? 'offline' : live;   // one "Signal lost" here, gone quiet or never heard
     now[s] = (now[s] || 0) + 1;
   }
   const statusSeg = [
     { key: 'running', label: 'Running' }, { key: 'idle', label: 'Idle' }, { key: 'stopped', label: 'Stopped' }, { key: 'offline', label: 'Signal lost' },
+    { key: 'manual', label: 'Manual' },
   ].map((s) => ({ label: s.label, value: now[s.key] || 0, color: STATUS_COLORS[s.key] || STEEL })).filter((s) => s.value > 0);
   const total = machines.length;
+  const head = (
+    <div className="flex items-center justify-between gap-3 flex-wrap">
+      <h2 className="font-semibold text-sm text-primary">{machineId ? mName(machineId) : 'Fleet'} · {windowLabel}</h2>
+      <span className="text-[11px] text-steel">
+        {t.machines} machine{t.machines === 1 ? '' : 's'} · {t.reported} sent data in this window{t.manual ? ` · ${t.manual} entered by hand` : ''}
+      </span>
+    </div>
+  );
+  if (allByHand) {
+    return (
+      <div className="space-y-5">
+        {head}
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <Tile label="Production" value={rows.some((r) => r.production != null) ? fmtNum(t.production) : '—'} sub="entered by hand" color={ACCENT} icon={Factory} tint="rgba(13,148,136,0.07)" />
+        </div>
+        {machineId && from && to && (
+          <AnalysisCard title="Shift timing" subtitle={`what was entered for each shift · ${windowLabel}`} icon={Clock}>
+            <ManualShifts code={rows[0].code} from={from} to={to} />
+          </AnalysisCard>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <h2 className="font-semibold text-sm text-primary">{machineId ? mName(machineId) : 'Fleet'} · {windowLabel}</h2>
-        <span className="text-[11px] text-steel">{t.machines} machine{t.machines === 1 ? '' : 's'} · {t.reported} sent data in this window</span>
-      </div>
+      {head}
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-        <Tile label="Production" value={fmtNum(t.production)} sub={`${t.reportedProduction} of ${t.machines} counters reporting`} color={ACCENT} icon={Factory} tint="rgba(13,148,136,0.07)" />
+        <Tile label="Production" value={fmtNum(t.production)} sub={`${t.reportedProduction} of ${t.machines - t.manual} counters reporting${t.manual ? ` + ${t.manual} by hand` : ''}`} color={ACCENT} icon={Factory} tint="rgba(13,148,136,0.07)" />
         <Tile label="Availability" value={`${t.availabilityPct}%`} sub="runtime ÷ window" color={t.availabilityPct >= 80 ? ACCENT : t.availabilityPct >= 50 ? IDLE : STOPPED} icon={Activity} />
         <Tile label="Runtime" value={fmtDuration(t.runningMs)} sub="machine reporting, not down" color={ACCENT} icon={Timer} />
         <Tile label="Downtime" value={fmtDuration(t.downtimeMs)} sub={`idle + stopped · ${fmtNum(events)} events · ${openNow} open now`} color={DEEP_RED} icon={Clock} tint="rgba(220,38,38,0.05)" />

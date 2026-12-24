@@ -34,7 +34,9 @@ export const listAlerts = asyncHandler(async (req, res) => {
     machinesAffected: new Set(alerts.map((a) => a.machineId)).size,
   };
 
-  const machines = snapshot.map((m) => ({
+  // A score is read off a machine's signals. One entered by hand sends none, and
+  // "100 / healthy" would be a word nobody measured: it is not scored at all.
+  const machines = snapshot.filter((m) => m.status !== 'manual').map((m) => ({
     machineId: m.machineId, name: m.name, class: m.class, status: m.status,
     health: m.health.status, score: m.health.score, alerts: m.health.counts.total, lastSeenAt: m.lastSeenAt,
   }));
