@@ -865,7 +865,7 @@ function MachineCard({ machine, liveTick, activity: liveActivity, assignment, da
           )}
           {activity.offlineMs >= 60_000 && (activity.unaccountedMs ?? 0) >= 60_000 && ' · '}
           {(activity.unaccountedMs ?? 0) >= 60_000 && (
-            <span title="Window time the machine's own run / idle / stopped counters never claimed - they do not tick while its motors are off or it is in manual mode">{fmtDuration(activity.unaccountedMs as number)} in no state</span>
+            <span title="Time in this window that was not recorded as running, idle, stopped or signal lost">{fmtDuration(activity.unaccountedMs as number)} in no state</span>
           )}
         </div>
       )}

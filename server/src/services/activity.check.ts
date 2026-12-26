@@ -77,6 +77,33 @@ eq('one sample is not a signal', runMsFromSeries(series(1), 'flag'), null);
 
 console.log('activity: step + run-signal checks passed');
 
+// ── A machine's own books, checked against the clock ────────────────────────
+import { fillBooks, splitByState, type TimeSplit } from './activity.service.js';
+
+const mins = (running: number, idle: number, stopped: number): TimeSplit => ({ running: running * 60_000, idle: idle * 60_000, stopped: stopped * 60_000 });
+// The plant's own figures, Shift A of 26 Dec 2026: what the counters moved, and
+// what the readings said. SPG05 counted 217 of 475 minutes, SPG06 223 of 479,
+// ISB03 all of its running and idle and a quarter of its stop.
+eq('SPG05: slow in every state', fillBooks(mins(197, 20, 0), mins(430, 45, 0)), mins(430, 45, 0));
+eq('SPG06: slow in every state', fillBooks(mins(111, 112, 0), mins(239, 240, 0)), mins(239, 240, 0));
+eq('ISB03: only the stop runs slow', fillBooks(mins(56, 126, 72), mins(56, 126, 296)), mins(56, 126, 296));
+// Seconds that cover the clock are the answer, whatever the status field says.
+eq('books that keep up are left alone', fillBooks(mins(300, 120, 60), mins(200, 220, 60)), mins(300, 120, 60));
+eq('…also when they count through a signal loss', fillBooks(mins(300, 120, 60), mins(200, 80, 40)), mins(300, 120, 60));
+// A minute lost at the window's edge goes where the readings were, and no further.
+eq('only what is missing is filled in', fillBooks(mins(300, 119, 60), mins(200, 220, 60)), mins(300, 120, 60));
+eq('no readings, nothing to fill with', fillBooks(mins(10, 5, 0), mins(0, 0, 0)), mins(10, 5, 0));
+
+const bucket = (t: number, n: number, running: number, idle: number, stopped: number) => ({ t: t * 60_000, n, running, idle, stopped });
+const T9 = 9 * 60_000;
+eq('a bucket is split by its readings', splitByState([bucket(0, 4, 3, 1, 0)], 60_000, 0, T9), { running: 45_000, idle: 15_000, stopped: 0 });
+eq('a short gap is held, a long one is not',
+  splitByState([bucket(0, 1, 1, 0, 0), bucket(3, 1, 0, 1, 0), bucket(30, 1, 0, 0, 1)], 60_000, 0, 60 * 60_000), mins(3, 1, 1));
+eq('nothing outside the window', splitByState([bucket(0, 1, 1, 0, 0), bucket(1, 1, 1, 0, 0)], 60_000, 20_000, 90_000), { running: 70_000, idle: 0, stopped: 0 });
+eq('a state nobody knows is credited to nobody', splitByState([bucket(0, 2, 1, 0, 0)], 60_000, 0, T9), { running: 30_000, idle: 0, stopped: 0 });
+
+console.log('activity: own-books checks passed');
+
 // ── Reporting intervals and timeline subtraction ────────────────────────────
 import { coverageIntervals, subtractMs, type Interval } from './activity.service.js';
 

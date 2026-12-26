@@ -67,11 +67,11 @@ const RUN_FLAG_RE = /^(is )?run(ning)?( flag| state)?$/;
 const normRunKey = (k: string): string =>
   k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().replace(/[._/\-]+/g, ' ').trim();
 
-// Some PLCs keep their OWN books for the whole day — run, idle and stopped
-// seconds side by side. Where all three exist they beat anything we reconstruct
-// from the status field: INTERNALSHOTBLASTING03's own counters say it was
-// stopped for 2.48h, while the span log (fed by a status field that lags) said
-// 7.59h.
+// Some collectors keep their OWN books for the whole day — run, idle and stopped
+// seconds side by side. Where all three exist they are read together — and
+// checked against the clock, because they can run slow (activity.service
+// #fillBooks): INTERNALSHOTBLASTING03's stop counter said 2.48h on a morning
+// its readings said "stopped" for 7.08h, and for four months we believed it.
 const IDLE_SECONDS_RE = /^idle (sec|secs|seconds|time)( today)?$/;
 const STOP_SECONDS_RE = /^stop(ped)? (sec|secs|seconds|time)( today)?$/;
 

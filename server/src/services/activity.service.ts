@@ -45,14 +45,12 @@ export interface ActivityRow {
   idleMs: number;
   stoppedMs: number;
   offlineMs: number;
-  // Window time the four buckets above do NOT cover. A machine whose own books
-  // are trusted is credited exactly what its counters moved, and they need not
-  // cover the clock: SPG06's run/idle/stop registers advanced 96 minutes across
-  // a 207-minute shift — they do not tick while its motors are off — and the
-  // other 111 minutes used to vanish, leaving four tiles that could not be
-  // reconciled against the window and nothing on screen admitting it. The
-  // engine only ever trimmed an EXCESS; a shortfall went unnoticed. Named here
-  // so a surface can show it instead of quietly losing it.
+  // Window time the four buckets above do NOT cover: a silence too short to be
+  // called signal lost, or a run flag that was off while nothing else was
+  // recorded. The engine only ever trimmed an EXCESS; a shortfall went
+  // unnoticed, leaving four tiles that could not be reconciled against the
+  // window. Named here so a surface can show it instead of quietly losing it.
+  // It is NOT where a slow counter's missing time goes any more — see fillBooks.
   unaccountedMs: number;
   production: number | null; // counter delta over the range
   // On a machine entered by hand, those pieces dia by dia, each against what the
@@ -82,6 +80,10 @@ export interface ActivityResult {
   from: Date;
   to: Date;                  // clipped to now — future time never counts
 }
+
+// One bucket of a machine's window: its counters as read, and how many of the
+// bucket's readings were in each state.
+type Point = { t: Date; v: unknown; r: unknown; i: unknown; s: unknown; n: number } & TimeSplit;
 
 type LeanM = { _id: unknown; code?: string; machineId?: string; name?: string; machineName?: string; type?: string; machineType?: string; manual?: boolean; lastReadingAt?: Date | null };
 type TeleRow = {
@@ -170,6 +172,45 @@ export function runMsFromSeries(series: { t: number; v: number }[], kind: 'secon
     if (s[i - 1].v >= 1) ms += Math.min(s[i].t - s[i - 1].t, GRACE_MS);
   }
   return ms;
+}
+
+export type TimeSplit = { running: number; idle: number; stopped: number };
+const STATES = ['running', 'idle', 'stopped'] as const;
+
+/** How long a machine's READINGS say it ran, idled and stood still: each bucket
+ *  is split by the states of the readings in it, and holds until the next one
+ *  when that comes within the same grace reporting coverage allows. */
+export function splitByState(pts: (TimeSplit & { t: number; n: number })[], binMs: number, fromMs: number, endMs: number): TimeSplit {
+  const s = pts.filter((p) => p.n > 0).sort((a, b) => a.t - b.t);
+  const out: TimeSplit = { running: 0, idle: 0, stopped: 0 };
+  s.forEach((p, i) => {
+    const next = i + 1 < s.length && s[i + 1].t - p.t <= GRACE_MS ? s[i + 1].t : p.t + binMs;
+    const ms = Math.max(0, Math.min(next, endMs) - Math.max(p.t, fromMs));
+    for (const k of STATES) out[k] += ms * (p[k] / p.n);
+  });
+  return out;
+}
+
+/** A machine's own run / idle / stopped seconds, with the time they left out put
+ *  back in the state its readings were in.
+ *
+ *  The collectors that keep these seconds add the time since their last round,
+ *  but never more than 5 s of it. SPG05 and SPG06 need ~11 s a round, so all
+ *  their counters run at 46 % of the clock: on 26 Dec 2026 SPG05 was credited
+ *  3h 38m of an eight-hour shift in which it made 128 pieces. ISB03 keeps up
+ *  until its PLC stops answering, then needs ~20 s and books a quarter of the
+ *  stop. The state beside each reading comes from the same program and misses
+ *  nothing, so it says where the lost time belongs.
+ *
+ *  Only what is MISSING is filled in. Seconds that cover the clock are the
+ *  answer, to the second, whatever the status field says (HYDRAULICPRESS02's
+ *  did: 14.79 h of 14.78). */
+export function fillBooks(own: TimeSplit, said: TimeSplit): TimeSplit {
+  const missed = STATES.reduce((n, k) => n + said[k] - own[k], 0);
+  if (missed <= 0) return own;
+  const short = STATES.reduce((n, k) => n + Math.max(0, said[k] - own[k]), 0);
+  const fill = (k: keyof TimeSplit): number => Math.round(own[k] + Math.max(0, said[k] - own[k]) * (missed / short));
+  return { running: fill('running'), idle: fill('idle'), stopped: fill('stopped') };
 }
 
 export type Interval = { s: number; e: number };
@@ -261,7 +302,7 @@ export async function computeActivity(
     .lean()) as LeanM[];
   const refs = [...new Set(machines.flatMap((m) => [m.code, m.machineId].filter(Boolean) as string[]))];
 
-  const cacheKey = 'activity5:' + JSON.stringify(scope || 'all') + ':' + JSON.stringify(only || null)
+  const cacheKey = 'activity6:' + JSON.stringify(scope || 'all') + ':' + JSON.stringify(only || null)
     + ':' + fromD.toISOString() + ':' + toD.toISOString();
   // Month / year windows scan far more telemetry but change far more slowly:
   // cache them longer and give Atlas more time, so the dashboard's group panels
@@ -377,6 +418,9 @@ export async function computeActivity(
       // day, bounded by one bucket of output.
       const field = (key: string | null | undefined) =>
         (key ? { $getField: { field: key, input: '$data' } } : null);
+      // Readings of the bucket in one state — asked only where the machine keeps
+      // all three of its own books, to see whether they cover the clock.
+      const inState = (s: string) => ({ $sum: { $cond: [{ $eq: [{ $toLower: { $ifNull: ['$status', ''] } }, s] }, 1, 0] } });
       const made = (await Promise.all(keyed.map(async (k) => {
         const rows = await Telemetry.aggregate([
           // A reading whose collector could not see the machine carries a
@@ -397,11 +441,17 @@ export async function computeActivity(
             sv: field(k.books.stop),
           } },
           { $match: { $or: [{ pv: { $type: NUMERIC } }, { rv: { $type: NUMERIC } }] } },
-          { $group: { _id: bucket, pv: { $max: '$pv' }, rv: { $max: '$rv' }, iv: { $max: '$iv' }, sv: { $max: '$sv' } } },
-        ]).allowDiskUse(true).option({ maxTimeMS }).exec() as { _id: Date; pv: unknown; rv: unknown; iv: unknown; sv: unknown }[];
+          { $group: {
+            _id: bucket, pv: { $max: '$pv' }, rv: { $max: '$rv' }, iv: { $max: '$iv' }, sv: { $max: '$sv' },
+            ...(k.books.idle && k.books.stop
+              ? { n: { $sum: 1 }, running: inState('running'), idle: inState('idle'), stopped: inState('stopped') } : {}),
+          } },
+        ]).allowDiskUse(true).option({ maxTimeMS }).exec() as ({ _id: Date; pv: unknown; rv: unknown; iv: unknown; sv: unknown; n?: number } & Partial<TimeSplit>)[];
         if (!rows.length) return null;
-        return { _id: k.id, pts: rows.map((r) => ({ t: r._id, v: r.pv, r: r.rv, i: r.iv, s: r.sv })) };
-      }))).filter(Boolean) as { _id: string; pts: { t: Date; v: unknown; r: unknown; i: unknown; s: unknown }[] }[];
+        return { _id: k.id, pts: rows.map((r) => ({
+          t: r._id, v: r.pv, r: r.rv, i: r.iv, s: r.sv, n: r.n ?? 0, running: r.running ?? 0, idle: r.idle ?? 0, stopped: r.stopped ?? 0,
+        })) };
+      }))).filter(Boolean) as { _id: string; pts: Point[] }[];
 
       // Mean temperature over the window, averaged in the database. A furnace's
       // reading is the mean across its work zones (T1…T4), so each document
@@ -461,13 +511,12 @@ export async function computeActivity(
   // fabricated hundreds of pieces.
   // ponytail: a one-sample lookahead is the whole heuristic; a counter that
   // stays wrong for two consecutive buckets still fools it.
-  type Point = { t: Date; v: number | null; r: number | null; i: number | null; s: number | null };
-  type Sample = { t: number; v: number | null; r: number | null; i: number | null; s: number | null };
+  type Sample = { t: number; v: number | null; r: number | null; i: number | null; s: number | null; n: number } & TimeSplit;
   const num = (x: unknown): number | null => (x == null ? null : Number(x));
   const seriesBy = new Map<string, Sample[]>(
     ((teleAgg as { made: { _id: string; pts: Point[] }[] }).made || [])
       .map((m) => [m._id, m.pts
-        .map((x) => ({ t: new Date(x.t).getTime(), v: num(x.v), r: num(x.r), i: num(x.i), s: num(x.s) }))
+        .map((x) => ({ ...x, t: new Date(x.t).getTime(), v: num(x.v), r: num(x.r), i: num(x.i), s: num(x.s) }))
         .sort((a, b) => a.t - b.t)]),
   );
   const booksBy = new Map<string, MachineBooks>(
@@ -502,7 +551,11 @@ export async function computeActivity(
       const ms = runMsFromSeries(seriesOf(id, field), 'seconds');
       return ms == null ? null : ms;
     };
-    return { runMs, idleMs: secs('i', books.idle), stopMs: secs('s', books.stop) };
+    const idleMs = secs('i', books.idle), stopMs = secs('s', books.stop);
+    if (idleMs == null || stopMs == null) return { runMs, idleMs, stopMs };
+    const t = fillBooks({ running: runMs, idle: idleMs, stopped: stopMs },
+      splitByState(seriesBy.get(id) || [], binMs, fromD.getTime(), endMs));
+    return { runMs: t.running, idleMs: t.idle, stopMs: t.stopped };
   };
 
   // The counter key each machine's series was read with (chosen above: the
@@ -624,8 +677,8 @@ export async function computeActivity(
       : (readings > 0 ? subtractMs(cover, spans) : 0);
 
     // When the machine keeps its own books for the whole day, use them for idle
-    // and stopped too — one clock for the whole pie. ISB03's span log claimed
-    // 7.59h stopped where the machine's own counter says 2.48h.
+    // and stopped too — one clock for the whole pie, with the time they leave
+    // out filled in (fillBooks).
     if (trustSignal && own?.idleMs != null) down.idle = Math.min(own.idleMs, windowMs);
     if (trustSignal && own?.stopMs != null) down.stopped = Math.min(own.stopMs, windowMs);
 
